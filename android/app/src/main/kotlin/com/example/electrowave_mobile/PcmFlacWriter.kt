@@ -9,6 +9,11 @@ import java.io.ByteArrayOutputStream
  * FLAC bitstream specification: RFC 9639, STREAMINFO and verbatim subframes.
  */
 class PcmFlacWriter(file:File,private val rate:Int) {
+    companion object {
+        const val MAX_BYTES=512L*1024*1024
+        /** Stereo, 24 bits each; frame headers add a fraction of a percent. */
+        const val BYTES_PER_FRAME=6
+    }
     private val out=RandomAccessFile(file,"rw")
     private val left=IntArray(4096);private val right=IntArray(4096)
     private var count=0;private var frame=0;private var total=0L
@@ -37,7 +42,7 @@ class PcmFlacWriter(file:File,private val rate:Int) {
         val block=ByteArrayOutputStream();val h=header.toByteArray();block.write(h);block.write(crc(h,8,0x07))
         for(samples in arrayOf(left,right)) {block.write(2);for(i in 0 until count){val s=samples[i];block.write((s shr 16) and 255);block.write((s shr 8) and 255);block.write(s and 255)}}
         val bytes=block.toByteArray();out.write(bytes);val checksum=crc(bytes,16,0x8005);out.write(checksum shr 8);out.write(checksum and 255);count=0
-        check(out.length()<=512L*1024*1024) {"Derived audio exceeds the 512 MB working limit"}
+        check(out.length()<=MAX_BYTES) {"Derived audio exceeds the 512 MB working limit"}
     }
     fun close() {
         try {

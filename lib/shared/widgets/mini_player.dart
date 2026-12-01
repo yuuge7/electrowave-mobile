@@ -29,6 +29,7 @@ class MiniPlayer extends ConsumerWidget {
     if (current == null) return const SizedBox.shrink();
 
     final playing = ref.watch(playingProvider).value ?? false;
+    final preparing = ref.watch(preparingProvider).value;
     final position = ref.watch(positionProvider).value ?? Duration.zero;
     final duration = current.durationMs > 0
         ? Duration(milliseconds: current.durationMs)
@@ -105,7 +106,10 @@ class MiniPlayer extends ConsumerWidget {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              current.artist,
+                              preparing == null
+                                  ? current.artist
+                                  : 'Preparing audio · '
+                                        '${formatPercent(preparing)}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: Theme.of(context)

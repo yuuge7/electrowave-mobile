@@ -44,6 +44,12 @@ android {
         }
     }
 
+    lint {
+        // Only ever fires on local.properties, which Flutter generates with
+        // unescaped Windows paths and which is never committed.
+        disable += "PropertyEscape"
+    }
+
     buildTypes {
         debug {
             // Emulator/integration runs must never uninstall the signed app

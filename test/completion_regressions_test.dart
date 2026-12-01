@@ -60,7 +60,7 @@ void main() {
       updates: {db.tracks},
     );
     await db.recordPlay(twin);
-    final session = await db.startListeningSession(twin);
+    final session = (await db.startListeningSession(twin))!;
     await db.saveListenedMs(session, 1234);
     await db.updateTrackTags(keep, title: const Value('Other'));
     final track = (await db.trackById(keep))!;

@@ -14,7 +14,12 @@ import 'riff_tag_writer.dart';
 import 'rating_tags.dart';
 import 'flac_tag_writer.dart';
 
-/// Edited tag values. A null field means "leave this tag alone".
+/// Edited tag values.
+///
+/// Null leaves a tag alone. An empty string, or 0 for a number, removes it:
+/// the frame is dropped from the file rather than written blank, because a
+/// blank frame is not the same as none — readers take an empty album artist
+/// to be the artist.
 class TagEdit {
   const TagEdit({
     this.title,
@@ -28,6 +33,50 @@ class TagEdit {
     this.year,
   });
 
+  /// Only what differs between [track] and the text in an edit form, so saving
+  /// one change does not rewrite every other tag in the file.
+  ///
+  /// Throws [FormatException], with a message fit to show, when a number
+  /// field holds something else.
+  factory TagEdit.changes(
+    Track track, {
+    required String title,
+    required String artist,
+    required String album,
+    required String albumArtist,
+    required String genre,
+    required String trackNumber,
+    required String discNumber,
+    required String year,
+  }) {
+    String? text(String edited, String? before) {
+      final value = edited.trim();
+      return value == (before ?? '') ? null : value;
+    }
+
+    int? number(String edited, int? before, String label, int max) {
+      final value = edited.trim();
+      if (value == (before?.toString() ?? '')) return null;
+      if (value.isEmpty) return 0;
+      final parsed = int.tryParse(value);
+      if (parsed == null || parsed < 1 || parsed > max) {
+        throw FormatException('$label must be a number from 1 to $max');
+      }
+      return parsed;
+    }
+
+    return TagEdit(
+      title: text(title, track.title),
+      artist: text(artist, track.artist),
+      album: text(album, track.album),
+      albumArtist: text(albumArtist, track.albumArtist),
+      genre: text(genre, track.genre),
+      trackNumber: number(trackNumber, track.trackNumber, 'Track', 9999),
+      discNumber: number(discNumber, track.discNumber, 'Disc', 999),
+      year: number(year, track.year, 'Year', 9999),
+    );
+  }
+
   final int? rating;
   final String? albumArtist;
   final String? title;
@@ -37,7 +86,24 @@ class TagEdit {
   final int? trackNumber;
   final int? discNumber;
   final int? year;
+
+  bool get isEmpty => rating == null && !changesTags;
+
+  /// Anything other than the rating, which has its own writers.
+  bool get changesTags =>
+      title != null ||
+      artist != null ||
+      album != null ||
+      albumArtist != null ||
+      genre != null ||
+      trackNumber != null ||
+      discNumber != null ||
+      year != null;
 }
+
+String? _textOrNone(String value) => value.isEmpty ? null : value;
+int? _numberOrNone(int value) => value > 0 ? value : null;
+String _numberText(int value) => value > 0 ? '$value' : '';
 
 enum TagFileResult {
   /// The file now carries the edited tags.
@@ -87,9 +153,10 @@ TagFileResult applyTagEditToFile(String path, TagEdit edit) {
         'ALBUM_ARTIST': null,
       },
       if (edit.genre != null) 'GENRE': edit.genre,
-      if (edit.trackNumber != null) 'TRACKNUMBER': '${edit.trackNumber}',
-      if (edit.discNumber != null) 'DISCNUMBER': '${edit.discNumber}',
-      if (edit.year != null) 'DATE': '${edit.year}',
+      if (edit.trackNumber != null)
+        'TRACKNUMBER': _numberText(edit.trackNumber!),
+      if (edit.discNumber != null) 'DISCNUMBER': _numberText(edit.discNumber!),
+      if (edit.year != null) 'DATE': _numberText(edit.year!),
       if (edit.rating != null) 'RATING': '${edit.rating! * 20}',
     });
     if (_sameBytes(original, updated)) return TagFileResult.unchanged;
@@ -98,14 +165,7 @@ TagFileResult applyTagEditToFile(String path, TagEdit edit) {
   }
   if (edit.rating != null && p.extension(path).toLowerCase() == '.mp3') {
     file.writeAsBytesSync(writeMp3Rating(original, edit.rating!), flush: true);
-    if (edit.title != null ||
-        edit.artist != null ||
-        edit.album != null ||
-        edit.albumArtist != null ||
-        edit.genre != null ||
-        edit.trackNumber != null ||
-        edit.discNumber != null ||
-        edit.year != null) {
+    if (edit.changesTags) {
       final before = _durationOf(file);
       _updateTags(file, edit);
       file.writeAsBytesSync(
@@ -149,20 +209,33 @@ void _updateTags(File file, TagEdit edit) {
     if (edit.rating != null && metadata is VorbisMetadata) {
       metadata.unknowns['RATING'] = '${edit.rating! * 20}';
     }
-    if (edit.albumArtist != null) {
-      if (metadata is Mp3Metadata) metadata.bandOrOrchestra = edit.albumArtist;
-      if (metadata is VorbisMetadata) {
-        metadata.albumArtist = [edit.albumArtist!];
-      }
-      if (metadata is ApeMetadata) metadata.albumArtist = edit.albumArtist;
+    if (edit.albumArtist case final value?) {
+      final albumArtist = _textOrNone(value);
+      if (metadata is Mp3Metadata) metadata.bandOrOrchestra = albumArtist;
+      if (metadata is VorbisMetadata) metadata.albumArtist = [?albumArtist];
+      if (metadata is ApeMetadata) metadata.albumArtist = albumArtist;
     }
-    if (edit.title != null) metadata.setTitle(edit.title!);
-    if (edit.artist != null) metadata.setArtist(edit.artist!);
-    if (edit.album != null) metadata.setAlbum(edit.album!);
-    if (edit.genre != null) metadata.setGenres([edit.genre!]);
-    if (edit.trackNumber != null) metadata.setTrackNumber(edit.trackNumber);
-    if (edit.discNumber != null) metadata.setCD(edit.discNumber, null);
-    if (edit.year != null) metadata.setYear(DateTime(edit.year!));
+    if (edit.title != null) metadata.setTitle(_textOrNone(edit.title!));
+    if (edit.artist != null) metadata.setArtist(_textOrNone(edit.artist!));
+    if (edit.album != null) metadata.setAlbum(_textOrNone(edit.album!));
+    if (edit.genre != null) {
+      metadata.setGenres([?_textOrNone(edit.genre!)]);
+      // Written in place of the genre list when that is empty.
+      if (metadata is Mp3Metadata) metadata.contentType = null;
+    }
+    if (edit.trackNumber != null) {
+      metadata.setTrackNumber(_numberOrNone(edit.trackNumber!));
+    }
+    if (edit.discNumber case final value?) {
+      final disc = _numberOrNone(value);
+      metadata.setCD(disc, null);
+      // setCD ignores null here, so it cannot clear the frame.
+      if (metadata is Mp3Metadata && disc == null) metadata.partOfSet = null;
+    }
+    if (edit.year case final value?) {
+      final year = _numberOrNone(value);
+      metadata.setYear(year == null ? null : DateTime(year));
+    }
   });
 }
 
@@ -172,8 +245,8 @@ Map<String, String> _riffInfo(TagEdit edit) => {
   if (edit.artist != null) 'IART': edit.artist!,
   if (edit.album != null) 'IPRD': edit.album!,
   if (edit.genre != null) 'IGNR': edit.genre!,
-  if (edit.trackNumber != null) 'ITRK': '${edit.trackNumber}',
-  if (edit.year != null) 'ICRD': '${edit.year}',
+  if (edit.trackNumber != null) 'ITRK': _numberText(edit.trackNumber!),
+  if (edit.year != null) 'ICRD': _numberText(edit.year!),
 };
 
 /// A WAV's embedded ID3v2 tag, edited with the regular ID3 writer by giving
@@ -241,32 +314,56 @@ class TagWriter {
   /// Returns null on full success, or a message describing why the file itself
   /// could not be updated while the library was.
   Future<String?> apply(Track track, TagEdit edit) async {
-    final fileError = await _writeFile(track.filePath, edit);
+    final path = track.filePath;
+    // [track] may be a snapshot from before an earlier write.
+    final row = await db.trackById(track.id) ?? track;
+    final before = await _statOf(path);
+    final wasInStep =
+        before != null &&
+        before.size == row.fileSize &&
+        before.modified.millisecondsSinceEpoch == row.fileModifiedMs.abs();
+
+    final fileError = await _writeFile(path, edit);
 
     if (edit.rating != null) await db.setRating(track.id, edit.rating!);
-    await db.updateTrackTags(
-      track.id,
-      albumArtist: edit.albumArtist == null
-          ? const Value.absent()
-          : Value(
-              edit.albumArtist!.trim().isEmpty
-                  ? null
-                  : edit.albumArtist!.trim(),
-            ),
-      title: edit.title == null ? const Value.absent() : Value(edit.title!),
-      artist: edit.artist == null ? const Value.absent() : Value(edit.artist!),
-      album: edit.album == null ? const Value.absent() : Value(edit.album!),
-      genre: edit.genre == null ? const Value.absent() : Value(edit.genre),
-      trackNumber: edit.trackNumber == null
-          ? const Value.absent()
-          : Value(edit.trackNumber),
-      discNumber: edit.discNumber == null
-          ? const Value.absent()
-          : Value(edit.discNumber),
-      year: edit.year == null ? const Value.absent() : Value(edit.year),
-    );
+    if (edit.changesTags) {
+      Value<T> changed<F, T>(F? field, T Function(F) convert) =>
+          field == null ? Value<T>.absent() : Value(convert(field));
+      await db.updateTrackTags(
+        track.id,
+        albumArtist: changed(edit.albumArtist, (v) => _textOrNone(v.trim())),
+        title: changed(edit.title, (v) => v),
+        artist: changed(edit.artist, (v) => v.isEmpty ? kUnknownArtist : v),
+        album: changed(edit.album, (v) => v.isEmpty ? kUnknownAlbum : v),
+        genre: changed(edit.genre, _textOrNone),
+        trackNumber: changed(edit.trackNumber, _numberOrNone),
+        discNumber: changed(edit.discNumber, _numberOrNone),
+        year: changed(edit.year, _numberOrNone),
+      );
+    }
+
+    // Without this the next scan takes our own write for an outside change and
+    // re-imports the file, dropping whatever its format could not store. Left
+    // alone when the file had already moved on before the edit: that change
+    // still has to be imported.
+    final after = fileError == null && wasInStep ? await _statOf(path) : null;
+    if (after != null) {
+      final modified = after.modified.millisecondsSinceEpoch;
+      await db.updateTrackFingerprint(
+        track.id,
+        path,
+        fileSize: after.size,
+        // Still waiting to be checked? Then it still is.
+        fileModifiedMs: row.fileModifiedMs < 0 ? -modified : modified,
+      );
+    }
 
     return fileError;
+  }
+
+  static Future<FileStat?> _statOf(String path) async {
+    final stat = await File(path).stat();
+    return stat.type == FileSystemEntityType.notFound ? null : stat;
   }
 
   Future<String?> _writeFile(String path, TagEdit edit) async {

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/services/local_log.dart';
 import '../../../shared/utils/app_exit.dart';
 import 'player_providers.dart';
 
@@ -35,7 +36,16 @@ final sleepTimerProvider =
       SleepTimerNotifier.new,
     );
 
+/// Ends the process. A provider so tests can fire the timer and survive it.
+final closeAppProvider = Provider<Future<void> Function()>((ref) => closeApp);
+
 class SleepTimerNotifier extends Notifier<SleepTimerState?> {
+  /// Pauses and saves everything, awaited before the app closes. Set by the
+  /// player controller. Reaching for the controller from here instead would
+  /// close a loop, since it already listens to this timer — and Riverpod
+  /// refuses that read in debug builds, so the timer never fired in them.
+  Future<void> Function()? onExpired;
+
   Timer? _ticker;
   StreamSubscription<Duration>? _positionSub;
   double _baseVolume = 100;
@@ -114,14 +124,19 @@ class SleepTimerNotifier extends Notifier<SleepTimerState?> {
     if (_fired) return;
     _fired = true;
     _ticker?.cancel();
-    await ref.read(playerControllerProvider.notifier).stopFromSleepTimer();
-    _clearFade();
-    _teardown();
-    state = null;
-    // Tears down the media notification before the process goes; a killed
-    // foreground service can otherwise leave its notification behind.
-    await ref.read(audioHandlerProvider).stop();
-    await closeApp();
+    try {
+      await onExpired?.call();
+      _clearFade();
+      _teardown();
+      state = null;
+      // Tears down the media notification before the process goes; a killed
+      // foreground service can otherwise leave its notification behind.
+      await ref.read(audioHandlerProvider).stop();
+    } catch (e, s) {
+      // Music playing on all night is worse than a setting left unsaved.
+      LocalLog.record(e, s);
+    }
+    await ref.read(closeAppProvider)();
   }
 
   void _tick() {

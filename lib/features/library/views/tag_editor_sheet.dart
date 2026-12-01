@@ -73,28 +73,43 @@ class _TagEditorDialogState extends ConsumerState<_TagEditorDialog> {
       return;
     }
 
-    setState(() => _saving = true);
     final navigator = Navigator.of(context);
     final messenger = ScaffoldMessenger.of(context);
 
-    final edit = TagEdit(
-      albumArtist: _albumArtist.text.trim(),
-      title: _title.text.trim(),
-      artist: _artist.text.trim().isEmpty
-          ? kUnknownArtist
-          : _artist.text.trim(),
-      album: _album.text.trim().isEmpty ? 'Unknown album' : _album.text.trim(),
-      genre: _genre.text.trim(),
-      trackNumber: int.tryParse(_trackNumber.text.trim()),
-      discNumber: int.tryParse(_discNumber.text.trim()),
-      year: int.tryParse(_year.text.trim()),
-    );
-
-    final writer = ref.read(tagWriterProvider);
-    final rating = _rating.round();
+    final TagEdit edit;
     try {
-      var error = await writer.apply(widget.track, edit);
-      if (rating != widget.track.rating) {
+      edit = TagEdit.changes(
+        widget.track,
+        title: _title.text,
+        artist: _artist.text,
+        album: _album.text,
+        albumArtist: _albumArtist.text,
+        genre: _genre.text,
+        trackNumber: _trackNumber.text,
+        discNumber: _discNumber.text,
+        year: _year.text,
+      );
+    } on FormatException catch (e) {
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(e.message)));
+      return;
+    }
+    final rating = _rating.round();
+    final ratingChanged = rating != widget.track.rating;
+    if (edit.isEmpty && !ratingChanged) {
+      navigator.pop();
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(content: Text('No tags changed')));
+      return;
+    }
+
+    setState(() => _saving = true);
+    final writer = ref.read(tagWriterProvider);
+    try {
+      var error = edit.isEmpty ? null : await writer.apply(widget.track, edit);
+      if (ratingChanged) {
         error =
             await writer.apply(widget.track, TagEdit(rating: rating)) ?? error;
       }

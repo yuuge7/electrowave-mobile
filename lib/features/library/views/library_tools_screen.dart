@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,26 +8,29 @@ import '../../player/services/audio_analyzer.dart';
 import '../../player/providers/player_providers.dart';
 import '../providers/library_providers.dart';
 
-final librarySummaryProvider = FutureProvider.autoDispose<Map<String, Object>>((
-  ref,
-) async {
-  ref.watch(scanControllerProvider.select((s) => s.running));
-  final db = ref.watch(databaseProvider);
-  final tracks = await db.watchLibrary().first;
-  final formats = <String, int>{};
-  var size = 0, ms = 0;
-  for (final t in tracks) {
-    final ext = t.filePath.split('.').last.toUpperCase();
-    formats.update(ext, (n) => n + 1, ifAbsent: () => 1);
-    size += t.fileSize > 0
-        ? t.fileSize
-        : (await File(t.filePath).exists()
-              ? await File(t.filePath).length()
-              : 0);
-    ms += t.durationMs;
-  }
-  return {'songs': tracks.length, 'bytes': size, 'ms': ms, 'formats': formats};
-});
+/// Live, so removing or restoring a track shows up without a rescan.
+final librarySummaryProvider = StreamProvider.autoDispose<Map<String, Object>>(
+  (ref) => ref.watch(databaseProvider).watchLibrary().asyncMap((tracks) async {
+    final formats = <String, int>{};
+    var size = 0, ms = 0;
+    for (final t in tracks) {
+      final ext = t.filePath.split('.').last.toUpperCase();
+      formats.update(ext, (n) => n + 1, ifAbsent: () => 1);
+      size += t.fileSize > 0
+          ? t.fileSize
+          : (await File(t.filePath).exists()
+                ? await File(t.filePath).length()
+                : 0);
+      ms += t.durationMs;
+    }
+    return {
+      'songs': tracks.length,
+      'bytes': size,
+      'ms': ms,
+      'formats': formats,
+    };
+  }),
+);
 
 class LibraryToolsScreen extends ConsumerStatefulWidget {
   const LibraryToolsScreen({super.key, required this.duplicates});
@@ -208,9 +212,11 @@ class _LibraryToolsScreenState extends ConsumerState<LibraryToolsScreen> {
                     icon: const Icon(Icons.remove_circle_outline),
                     onPressed: () async {
                       await ref.read(databaseProvider).softDeleteTrack(t.id);
-                      ref
-                          .read(playerControllerProvider.notifier)
-                          .removeTrackFromQueues(t.id);
+                      unawaited(
+                        ref
+                            .read(playerControllerProvider.notifier)
+                            .removeTrackFromQueues(t.id),
+                      );
                       if (!mounted) return;
                       setState(() {
                         group.removeWhere((track) => track.id == t.id);

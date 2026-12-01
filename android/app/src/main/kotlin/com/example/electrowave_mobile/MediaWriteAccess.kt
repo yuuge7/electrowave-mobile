@@ -34,7 +34,6 @@ import java.util.concurrent.Executors
  */
 class MediaWriteAccess(private val activity: Activity) : MethodChannel.MethodCallHandler {
 
-    private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
     /** The `request` call waiting on the system consent dialog. */
@@ -214,5 +213,8 @@ class MediaWriteAccess(private val activity: Activity) : MethodChannel.MethodCal
 
     private companion object {
         const val REQUEST_CODE = 0x7a65
+
+        /** Shared, so a recreated activity does not leave a thread behind. */
+        val io = Executors.newSingleThreadExecutor()
     }
 }

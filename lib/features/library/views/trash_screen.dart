@@ -18,15 +18,15 @@ class TrashScreen extends ConsumerWidget {
       ..showSnackBar(SnackBar(content: Text(message)));
   }
 
-  Future<void> _confirmEmpty(BuildContext context, WidgetRef ref) async {
+  Future<bool> _confirmDelete(BuildContext context, String what) async {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Delete permanently?'),
-        content: const Text(
-            'These tracks will be removed from the library for good, along '
-            'with their play history and playlist entries. The audio files on '
-            'your device are not deleted.'),
+        content: Text(
+            '$what will be removed from the library for good, along with any '
+            'play history and playlist entries. Audio files on your device '
+            'are not deleted.'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialogContext, false),
@@ -39,7 +39,11 @@ class TrashScreen extends ConsumerWidget {
         ],
       ),
     );
-    if (confirmed != true) return;
+    return confirmed ?? false;
+  }
+
+  Future<void> _emptyTrash(BuildContext context, WidgetRef ref) async {
+    if (!await _confirmDelete(context, 'These tracks')) return;
 
     final count = await ref.read(databaseProvider).emptyTrash();
     if (context.mounted) {
@@ -60,7 +64,7 @@ class TrashScreen extends ConsumerWidget {
             IconButton(
               icon: const Icon(Icons.delete_forever),
               tooltip: 'Delete all permanently',
-              onPressed: () => _confirmEmpty(context, ref),
+              onPressed: () => _emptyTrash(context, ref),
             ),
         ],
       ),
@@ -105,7 +109,12 @@ class TrashScreen extends ConsumerWidget {
                     IconButton(
                       icon: const Icon(Icons.delete_forever),
                       tooltip: 'Delete permanently',
-                      onPressed: () => db.purgeTrack(track.id),
+                      onPressed: () async {
+                        if (await _confirmDelete(
+                            context, '“${track.title}”')) {
+                          await db.purgeTrack(track.id);
+                        }
+                      },
                     ),
                   ],
                 ),

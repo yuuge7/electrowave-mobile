@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -101,7 +103,8 @@ class _TrackMenuSheet extends ConsumerWidget {
           title: const Text('Go to album'),
           onTap: () {
             Navigator.pop(context);
-            context.push('/album/${Uri.encodeComponent(track.album)}');
+            final album = albumKey(track.album, track.albumArtist);
+            context.push('/album/${Uri.encodeComponent(album)}');
           },
         ),
         ListTile(
@@ -127,7 +130,7 @@ class _TrackMenuSheet extends ConsumerWidget {
           onTap: () async {
             Navigator.pop(context);
             await ref.read(databaseProvider).softDeleteTrack(track.id);
-            controller.removeTrackFromQueues(track.id);
+            unawaited(controller.removeTrackFromQueues(track.id));
             if (context.mounted) {
               _toast(context, 'Removed from library: ${track.title}');
             }
@@ -201,35 +204,94 @@ Future<void> _showAddToPlaylist(
 }
 
 /// Small shared text-input dialog (new playlist, rename, custom minutes...).
+///
+/// [validate] returns what is wrong with the input, or null when it is fine.
+/// The dialog stays open and shows it, so nothing typed is lost.
 Future<String?> promptForText(
   BuildContext context, {
   required String title,
   String hint = '',
   String initial = '',
   TextInputType keyboardType = TextInputType.text,
+  String? Function(String value)? validate,
 }) {
-  final controller = TextEditingController(text: initial);
   return showDialog<String>(
     context: context,
-    builder: (dialogContext) => AlertDialog(
-      title: Text(title),
+    builder: (_) => _TextPrompt(
+      title: title,
+      hint: hint,
+      initial: initial,
+      keyboardType: keyboardType,
+      validate: validate,
+    ),
+  );
+}
+
+class _TextPrompt extends StatefulWidget {
+  const _TextPrompt({
+    required this.title,
+    required this.hint,
+    required this.initial,
+    required this.keyboardType,
+    required this.validate,
+  });
+
+  final String title;
+  final String hint;
+  final String initial;
+  final TextInputType keyboardType;
+  final String? Function(String value)? validate;
+
+  @override
+  State<_TextPrompt> createState() => _TextPromptState();
+}
+
+class _TextPromptState extends State<_TextPrompt> {
+  late final _controller = TextEditingController(text: widget.initial);
+  String? _error;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final error = widget.validate?.call(_controller.text);
+    if (error == null) {
+      Navigator.pop(context, _controller.text);
+    } else {
+      setState(() => _error = error);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
       content: TextField(
-        controller: controller,
+        controller: _controller,
         autofocus: true,
-        keyboardType: keyboardType,
-        decoration: InputDecoration(hintText: hint),
-        onSubmitted: (value) => Navigator.pop(dialogContext, value),
+        keyboardType: widget.keyboardType,
+        decoration: InputDecoration(
+          hintText: widget.hint,
+          errorText: _error,
+          errorMaxLines: 3,
+        ),
+        onChanged: (_) {
+          if (_error != null) setState(() => _error = null);
+        },
+        // Keeps the keyboard up, where the default would close it even when
+        // the input is refused.
+        onEditingComplete: _submit,
       ),
       actions: [
         TextButton(
-          onPressed: () => Navigator.pop(dialogContext),
+          onPressed: () => Navigator.pop(context),
           child: const Text('Cancel'),
         ),
-        FilledButton(
-          onPressed: () => Navigator.pop(dialogContext, controller.text),
-          child: const Text('OK'),
-        ),
+        FilledButton(onPressed: _submit, child: const Text('OK')),
       ],
-    ),
-  );
+    );
+  }
 }

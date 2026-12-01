@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/legacy.dart';
 
 import '../../../core/database/database.dart';
 import '../../../core/database/database_provider.dart';
+import '../../../core/services/local_log.dart';
 import '../services/audio_handler.dart';
 import '../services/listening_meter.dart';
 import '../services/playback_persistence.dart';
@@ -38,9 +39,12 @@ class PlayerQueueState {
     this.repeat = RepeatMode.off,
   });
 
+  /// Rebuilds a saved queue. When the saved track itself is gone ([current]
+  /// is null or deleted) the queue carries on from the one that would have
+  /// come next, so one removed track does not cost the whole queue.
   factory PlayerQueueState.restored(
     PersistedPlayback saved, {
-    required Track current,
+    required Track? current,
     required List<Track> contextTracks,
     required List<Track> manualTracks,
   }) {
@@ -63,9 +67,11 @@ class PlayerQueueState {
     for (final entry in newIndex.entries) {
       if (entry.key <= saved.contextIndex) anchor = entry.value;
     }
-    if (!saved.fromManualQueue &&
-        (anchor < 0 || context[anchor].id != current.id)) {
-      final actual = context.indexWhere((t) => t.id == current.id);
+    final playable = current != null && !current.isDeleted ? current : null;
+    if (playable != null &&
+        !saved.fromManualQueue &&
+        (anchor < 0 || context[anchor].id != playable.id)) {
+      final actual = context.indexWhere((t) => t.id == playable.id);
       if (actual >= 0) anchor = actual;
     }
     final validOrder =
@@ -74,13 +80,36 @@ class PlayerQueueState {
         saved.shuffleOrder.every(
           (i) => i >= 0 && i < saved.contextTrackIds.length,
         );
+    final manualQueue = manualTracks.where((t) => !t.isDeleted).toList();
+    final repeat = RepeatMode
+        .values[saved.repeatIndex.clamp(0, RepeatMode.values.length - 1)];
+
+    var resumed = playable;
+    var fromManualQueue = saved.fromManualQueue;
+    if (resumed == null && manualQueue.isNotEmpty) {
+      resumed = manualQueue.removeAt(0);
+      fromManualQueue = true;
+    } else if (resumed == null && context.isNotEmpty) {
+      final next = _resumeIndex(
+        order: saved.shuffle && validOrder
+            ? saved.shuffleOrder
+            : List.generate(saved.contextTrackIds.length, (i) => i),
+        from: saved.contextIndex,
+        available: newIndex.containsKey,
+        wrap: repeat == RepeatMode.all,
+      );
+      anchor = newIndex[next.index]!;
+      resumed = context[anchor];
+      fromManualQueue = false;
+    }
+
     return PlayerQueueState(
-      current: current,
+      current: resumed,
       context: context,
       contextIndex: anchor,
       contextName: saved.contextName,
-      manualQueue: manualTracks.where((t) => !t.isDeleted).toList(),
-      fromManualQueue: saved.fromManualQueue,
+      manualQueue: manualQueue,
+      fromManualQueue: fromManualQueue,
       shuffle: saved.shuffle,
       shuffleOrder: !saved.shuffle
           ? const []
@@ -94,8 +123,133 @@ class PlayerQueueState {
               for (var i = 0; i < context.length; i++)
                 if (i != anchor) i,
             ],
-      repeat: RepeatMode
-          .values[saved.repeatIndex.clamp(0, RepeatMode.values.length - 1)],
+      repeat: repeat,
+    );
+  }
+
+  /// Where to carry on when the track at [from] is no longer an option: the
+  /// next available entry in play [order], the first one when wrapping, or
+  /// failing both the nearest one before it ([ahead] is then false). At least
+  /// one entry has to be available.
+  static ({int index, bool ahead}) _resumeIndex({
+    required List<int> order,
+    required int from,
+    required bool Function(int index) available,
+    required bool wrap,
+  }) {
+    final at = order.indexOf(from);
+    for (final index in order.skip(at + 1)) {
+      if (available(index)) return (index: index, ahead: true);
+    }
+    final before = order.take(at < 0 ? 0 : at);
+    if (wrap) {
+      for (final index in before) {
+        if (available(index)) return (index: index, ahead: true);
+      }
+    }
+    for (final index in before.toList().reversed) {
+      if (available(index)) return (index: index, ahead: false);
+    }
+    return (index: order.firstWhere(available), ahead: false);
+  }
+
+  bool holdsAny(Set<int> ids) =>
+      ids.contains(current?.id) ||
+      manualQueue.any((t) => ids.contains(t.id)) ||
+      context.any((t) => ids.contains(t.id));
+
+  List<int> get _playOrder => shuffle && shuffleOrder.length == context.length
+      ? shuffleOrder
+      : List<int>.generate(context.length, (i) => i);
+
+  /// This queue without the tracks in [ids]. When the current track is one of
+  /// them, [resumeWith] is the track to load in its place — null when nothing
+  /// is left — and [ahead] tells whether that is moving forward, as opposed to
+  /// falling back to an earlier track because the queue ended here.
+  ({PlayerQueueState state, Track? resumeWith, bool ahead}) without(
+    Set<int> ids,
+  ) {
+    final losesCurrent = current != null && ids.contains(current!.id);
+    final manual = manualQueue.where((t) => !ids.contains(t.id)).toList();
+    bool stays(int index) => !ids.contains(context[index].id);
+    final anyLeft = context.any((t) => !ids.contains(t.id));
+
+    // Everything below is in terms of the old positions until the remap.
+    var position = contextIndex;
+    var ahead = true;
+    Track? resumeWith;
+    var manualNext = false;
+    if (losesCurrent && manual.isNotEmpty) {
+      resumeWith = manual.removeAt(0);
+      manualNext = true;
+    } else if (losesCurrent && anyLeft) {
+      final next = _resumeIndex(
+        order: _playOrder,
+        from: contextIndex,
+        available: stays,
+        wrap: repeat == RepeatMode.all,
+      );
+      position = next.index;
+      ahead = next.ahead;
+      resumeWith = context[position];
+    }
+    if (position >= 0 && position < context.length && !stays(position)) {
+      // The place to carry on from later: the entry played just before it.
+      final order = _playOrder;
+      position = order
+          .take(order.indexOf(position))
+          .toList()
+          .reversed
+          .firstWhere(stays, orElse: () => -1);
+    }
+
+    final newIndex = <int, int>{};
+    final newContext = <Track>[];
+    for (var i = 0; i < context.length; i++) {
+      if (!stays(i)) continue;
+      newIndex[i] = newContext.length;
+      newContext.add(context[i]);
+    }
+    return (
+      state: copyWith(
+        clearCurrent: losesCurrent && resumeWith == null,
+        manualQueue: manual,
+        context: newContext,
+        contextIndex: newIndex[position] ?? -1,
+        shuffleOrder: [for (final i in shuffleOrder) ?newIndex[i]],
+        fromManualQueue: losesCurrent ? manualNext : fromManualQueue,
+      ),
+      resumeWith: resumeWith,
+      ahead: ahead,
+    );
+  }
+
+  /// This queue after the row with id [from] was merged into [into]. A list
+  /// that held both keeps a single entry, at the place that is playing if it
+  /// is one of the two.
+  PlayerQueueState withMerged(int from, Track into) {
+    Track follow(Track t) => t.id == from || t.id == into.id ? into : t;
+    final merged = [
+      for (var i = 0; i < context.length; i++)
+        if (context[i].id == from || context[i].id == into.id) i,
+    ];
+    final kept = merged.contains(contextIndex)
+        ? contextIndex
+        : merged.firstOrNull;
+
+    final newIndex = <int, int>{};
+    final newContext = <Track>[];
+    for (var i = 0; i < context.length; i++) {
+      if (merged.contains(i) && i != kept) continue;
+      newIndex[i] = newContext.length;
+      newContext.add(follow(context[i]));
+    }
+    return copyWith(
+      current: current == null ? null : follow(current!),
+      manualQueue: manualQueue.map(follow).toList(),
+      context: newContext,
+      contextIndex: newIndex[contextIndex] ?? contextIndex,
+      shuffleOrder: [for (final i in shuffleOrder) ?newIndex[i]],
     );
   }
 
@@ -171,6 +325,13 @@ class PlayerController extends Notifier<PlayerQueueState> {
   StreamSubscription<Duration>? _positionSub;
   StreamSubscription<Track?>? _liveTrackSub;
 
+  /// Files in a row that could not be played. Cleared by one that does.
+  int _failedInARow = 0;
+
+  /// Give up after this many, instead of racing through a library whose
+  /// storage has gone away.
+  static const _maxFailedInARow = 10;
+
   // Measured listening time. Derived from how far the position actually
   // advanced rather than from wall-clock time, so pauses cost nothing and the
   // figure means "this much audio was heard" at any playback speed.
@@ -191,6 +352,16 @@ class PlayerController extends Notifier<PlayerQueueState> {
     _handler.onSkipToPrevious = () => previous();
     _handler.onCompleted = _handleCompletion;
     _handler.onGaplessAdvanced = _acceptGapless;
+    _handler.onLoadFailed = _handleLoadFailure;
+    _handler.onNotice = _notify;
+    final sleepTimer = ref.read(sleepTimerProvider.notifier);
+    sleepTimer.onExpired = stopFromSleepTimer;
+    final idChanges = _db.trackIdChanges.listen((change) {
+      _idChanges = _idChanges
+          .then((_) => _followIdChange(change))
+          .catchError(LocalLog.record);
+    });
+    ref.onDispose(idChanges.cancel);
     listenSelf((_, _) {
       if (!_loading) unawaited(_prepareNext());
     });
@@ -205,11 +376,15 @@ class PlayerController extends Notifier<PlayerQueueState> {
       handler.onSkipToPrevious = null;
       handler.onCompleted = null;
       handler.onGaplessAdvanced = null;
+      handler.onLoadFailed = null;
+      handler.onNotice = null;
+      sleepTimer.onExpired = null;
     });
 
     // Keep the home screen widget in step with play/pause. Track changes push
     // their own update from _loadAndPlay.
-    final playingSub = _handler.player.stream.playing.listen((playing) {
+    final playingSub = _handler.player.stream.playing.listen((_) {
+      final playing = _handler.playing;
       unawaited(
         _widgets.update(
           track: state.current,
@@ -252,6 +427,7 @@ class PlayerController extends Notifier<PlayerQueueState> {
     String contextName,
   ) async {
     await restore();
+    _failedInARow = 0;
     final index = contextTracks.indexWhere((t) => t.id == track.id);
     var next = state.copyWith(
       context: List.of(contextTracks),
@@ -275,6 +451,7 @@ class PlayerController extends Notifier<PlayerQueueState> {
   ) async {
     await restore();
     if (contextTracks.isEmpty) return;
+    _failedInARow = 0;
     final start = _random.nextInt(contextTracks.length);
     state = state.copyWith(
       context: List.of(contextTracks),
@@ -311,7 +488,8 @@ class PlayerController extends Notifier<PlayerQueueState> {
         _meter.listenedMs >= 1000 &&
         _handler.position.inMilliseconds < s.current!.durationMs - 2000 &&
         !ref.read(privateSessionProvider)) {
-      await _db.recordSkip(s.current!.id);
+      // Never let a statistic get between the listener and the next track.
+      unawaited(_record(() => _db.recordSkip(s.current!.id)));
     }
 
     if (auto && s.repeat == RepeatMode.one) {
@@ -492,29 +670,55 @@ class PlayerController extends Notifier<PlayerQueueState> {
   }
 
   /// Drop a track everywhere it appears (after a library soft delete).
-  void removeTrackFromQueues(int trackId) {
-    final s = state;
-    final contextIdx = s.context.indexWhere((t) => t.id == trackId);
-    var next = s.copyWith(
-      manualQueue: s.manualQueue.where((t) => t.id != trackId).toList(),
-    );
-    if (contextIdx >= 0) {
-      final newContext = List.of(s.context)..removeAt(contextIdx);
-      var newIndex = s.contextIndex;
-      if (contextIdx <= newIndex) newIndex -= 1;
-      newIndex = newContext.isEmpty
-          ? -1
-          : newIndex.clamp(-1, newContext.length - 1);
-      next = next.copyWith(
-        context: newContext,
-        contextIndex: newIndex,
-        shuffleOrder: next.shuffle && newContext.isNotEmpty
-            ? _makeShuffleOrder(newContext.length, max(0, newIndex))
-            : const [],
-      );
+  Future<void> removeTrackFromQueues(int trackId) =>
+      removeTracksFromQueues({trackId});
+
+  /// Drop several at once. If the current track is one of them, playback moves
+  /// on to the next one that stays — once, rather than through each track
+  /// about to go — and keeps playing only if it already was.
+  Future<void> removeTracksFromQueues(Set<int> trackIds) async {
+    await restore();
+    if (!state.holdsAny(trackIds)) return;
+    final wasPlaying = _handler.playing;
+    final result = state.without(trackIds);
+    final next = result.resumeWith;
+    if (next != null) {
+      state = result.state;
+      await _loadAndPlay(next, play: wasPlaying && result.ahead);
+    } else if (result.state.current == null && state.current != null) {
+      _loadGeneration++;
+      _loading = false;
+      // Books the time heard against the track before it is let go.
+      await _resetListening();
+      await _liveTrackSub?.cancel();
+      _liveTrackSub = null;
+      // Over again: something may have been queued while that was written.
+      state = state.without(trackIds).state;
+      await _handler.unload();
+      await _widgets.update(playing: false);
+    } else {
+      state = result.state;
     }
-    state = next;
-    unawaited(_saveState());
+    await _saveState();
+  }
+
+  Future<void> _idChanges = Future.value();
+
+  /// Keeps up with rows that were merged or deleted. Left alone, the player
+  /// would go on booking plays against an id that no longer exists.
+  Future<void> _followIdChange(TrackIdChange change) async {
+    if (!ref.mounted) return;
+    final into = change.to == null ? null : await _db.trackById(change.to!);
+    if (!ref.mounted) return;
+    if (into == null) return removeTrackFromQueues(change.from);
+    if (!state.holdsAny({change.from})) return;
+
+    final wasCurrent = state.current?.id == change.from;
+    state = state.withMerged(change.from, into);
+    _handler.replaceTrack(change.from, into);
+    // The listening session moved along with the row, so it just carries on.
+    if (wasCurrent) _watchCurrent(into);
+    await _saveState();
   }
 
   // ---------------------------------------------------------------------
@@ -522,7 +726,11 @@ class PlayerController extends Notifier<PlayerQueueState> {
   // ---------------------------------------------------------------------
 
   Future<void>? _restoring;
-  Future<void> restore() => _restoring ??= _restore();
+
+  /// Everything that plays waits for this, so it must never fail: a kept
+  /// failure would be thrown again at every attempt until the next launch.
+  Future<void> restore() =>
+      _restoring ??= _restore().catchError(LocalLog.record);
   Future<void> _restore() async {
     final saved = await _persistence.load();
     if (saved == null || saved.currentTrackId == null) {
@@ -532,18 +740,20 @@ class PlayerController extends Notifier<PlayerQueueState> {
 
     final contextTracks = await _db.tracksByIds(saved.contextTrackIds);
     final manualTracks = await _db.tracksByIds(saved.manualQueueIds);
-    final current = await _db.trackById(saved.currentTrackId!);
-    if (current == null || current.isDeleted) {
-      await _widgets.update(playing: false);
-      return;
-    }
+    final savedTrack = await _db.trackById(saved.currentTrackId!);
+    if (!ref.mounted) return;
 
     state = PlayerQueueState.restored(
       saved,
-      current: current,
+      current: savedTrack,
       contextTracks: contextTracks,
       manualTracks: manualTracks,
     );
+    final current = state.current;
+    if (current == null) {
+      await _widgets.update(playing: false);
+      return;
+    }
 
     _watchCurrent(current);
     unawaited(_widgets.update(track: current, playing: false));
@@ -551,46 +761,39 @@ class PlayerController extends Notifier<PlayerQueueState> {
     if (!await trackFileExists(current)) return;
 
     _playsBooked = 0;
-    final generation = _loadGeneration;
-    await _handler.loadTrack(current, autoPlay: false);
-    final target = Duration(milliseconds: saved.positionMs);
-    if (target > Duration.zero) {
-      // Seek once the media is actually loaded. A position at the very end
-      // (the app closed as the track finished) would park mpv at
-      // end-of-file, where play does nothing — start the track over instead.
-      Future<void> seekRestoredPosition(Duration duration) async {
-        if (!ref.mounted ||
-            generation != _loadGeneration ||
-            state.current?.id != current.id) {
-          return;
-        }
-        if (target < duration - const Duration(seconds: 1)) {
-          await _handler.seek(target);
-        }
-        await _widgets.update(
-          track: state.current,
-          playing: _handler.playing,
-          positionMs: _handler.position.inMilliseconds,
-        );
-      }
-
-      // Duration may already have been emitted before open() returned. A
-      // broadcast-only listener here would miss it and restore at zero.
-      final known = _handler.player.state.duration;
-      if (known > Duration.zero) {
-        await seekRestoredPosition(known);
-      } else {
-        _handler.player.stream.duration
-            .firstWhere((d) => d > Duration.zero)
-            .then(seekRestoredPosition)
-            .ignore();
-      }
-    }
+    await _handler.loadTrack(
+      current,
+      autoPlay: false,
+      // The saved position belongs to the saved track, not its stand-in.
+      startAt: current.id == saved.currentTrackId
+          ? Duration(milliseconds: saved.positionMs)
+          : Duration.zero,
+    );
+    if (!ref.mounted) return;
+    await _prepareNext();
+    await _widgets.update(
+      track: state.current,
+      playing: _handler.playing,
+      positionMs: _handler.position.inMilliseconds,
+    );
   }
 
   // ---------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------
+
+  /// Writes a statistic. Losing one is never worth more than a log entry.
+  Future<void> _record(Future<void> Function() write) async {
+    try {
+      await write();
+    } catch (e, s) {
+      LocalLog.record(e, s);
+    }
+  }
+
+  void _notify(String message) {
+    if (ref.mounted) ref.read(playerMessageProvider.notifier).state = message;
+  }
 
   void _watchCurrent(Track track) {
     _liveTrackSub?.cancel();
@@ -637,11 +840,15 @@ class PlayerController extends Notifier<PlayerQueueState> {
   }
 
   Future<void> _acceptGapless(Track track) async {
-    _transition = _transition.then((_) async {
+    // One failure must not stop every later transition from being handled.
+    _transition = _transition.catchError(LocalLog.record).then((_) async {
       if (!ref.mounted) return;
       _loading = true;
+      final generation = _loadGeneration;
       await _resetListening();
       if (!ref.mounted) return;
+      // A track picked by hand in the meantime wins, and owns [_loading].
+      if (generation != _loadGeneration) return;
       _playsBooked = 0;
       _startBooked = false;
       final s = state;
@@ -680,37 +887,65 @@ class PlayerController extends Notifier<PlayerQueueState> {
   }
 
   Future<void> _loadAndPlay(Track track, {bool play = true}) async {
-    _loadGeneration++;
+    final generation = ++_loadGeneration;
     if (!await trackFileExists(track)) {
-      ref.read(playerMessageProvider.notifier).state =
-          'File missing: ${track.title} — skipped';
+      if (!ref.mounted || generation != _loadGeneration) return;
+      _notify('File missing: ${track.title} — skipped');
       // Avoid infinite loops when everything is missing.
       final anyLeft =
           state.manualQueue.isNotEmpty ||
           _nextContextIndex(state, wrap: false) != null;
       if (anyLeft) {
         await next(play: play);
+      } else {
+        _loading = false;
       }
       return;
     }
+    if (!ref.mounted || generation != _loadGeneration) return;
     _playsBooked = 0;
     _startBooked = false;
     _loading = true;
-    // Closes the outgoing track's session while it is still `state.current`,
-    // so its time is booked against the right track.
-    await _resetListening();
-    state = state.copyWith(current: track);
-    _watchCurrent(track);
     try {
+      // Closes the outgoing track's session while it is still `state.current`,
+      // so its time is booked against the right track.
+      await _resetListening();
+      if (!ref.mounted || generation != _loadGeneration) return;
+      state = state.copyWith(current: track);
+      _watchCurrent(track);
       await _handler.loadTrack(track, autoPlay: play);
     } finally {
-      _loading = false;
+      // Whoever overtook this load is still using the flag.
+      if (generation == _loadGeneration) _loading = false;
     }
-    if (!ref.mounted) return;
+    if (!ref.mounted || generation != _loadGeneration) return;
     await _prepareNext();
     unawaited(_saveState());
     if (ref.mounted) {
       unawaited(_widgets.update(track: track, playing: _handler.playing));
+    }
+  }
+
+  /// A file that cannot be played must not stop the queue: say so and move on.
+  Future<void> _handleLoadFailure(Track track, bool wantedToPlay) async {
+    if (!ref.mounted || state.current?.id != track.id) return;
+    unawaited(_widgets.update(track: track, playing: false));
+    // Only being put back at launch. Pressing play tries again and reports it.
+    if (!wantedToPlay) return;
+
+    _failedInARow++;
+    final s = state;
+    final nextIndex = _nextContextIndex(s, wrap: s.repeat == RepeatMode.all);
+    final anyLeft =
+        s.manualQueue.isNotEmpty ||
+        (nextIndex != null && s.context[nextIndex].id != track.id);
+    if (!anyLeft) {
+      _notify('Can’t play ${track.title}');
+    } else if (_failedInARow >= _maxFailedInARow) {
+      _notify('Stopped: $_failedInARow files in a row can’t be played');
+    } else {
+      _notify('Can’t play ${track.title} — skipped');
+      await next();
     }
   }
 
@@ -776,6 +1011,7 @@ class PlayerController extends Notifier<PlayerQueueState> {
         ? Duration(milliseconds: track.durationMs)
         : _handler.player.state.duration;
     if (duration <= Duration.zero) return;
+    if (position > Duration.zero && _handler.playing) _failedInARow = 0;
 
     final added = _meter.add(
       position: position,
@@ -795,11 +1031,11 @@ class PlayerController extends Notifier<PlayerQueueState> {
         scrobbleThresholdMs(duration) + _playsBooked * duration.inMilliseconds;
     if (!_startBooked && _meter.listenedMs >= 1000) {
       _startBooked = true;
-      unawaited(_db.recordStart(track.id));
+      unawaited(_record(() => _db.recordStart(track.id)));
     }
     if (_meter.heardMs >= nextPlayAtMs) {
       _playsBooked++;
-      unawaited(_db.recordPlay(track.id));
+      unawaited(_record(() => _db.recordPlay(track.id)));
     }
 
     if (DateTime.now().difference(_lastWidget) >= const Duration(seconds: 10)) {
@@ -825,8 +1061,14 @@ class PlayerController extends Notifier<PlayerQueueState> {
 
   /// Persists the running total. Idempotent — it writes an absolute value, so
   /// calling it more often than needed only costs a write.
+  ///
+  /// Never fails. Loading a track waits for this, and each write waits for the
+  /// one before it, so a single error let through here would be thrown at
+  /// every later track change and nothing could be played until a restart.
   Future<void> _flushListening() {
-    _listenWrites = _listenWrites.then((_) => _flushListeningNow());
+    _listenWrites = _listenWrites
+        .then((_) => _flushListeningNow())
+        .catchError(LocalLog.record);
     return _listenWrites;
   }
 
@@ -840,9 +1082,13 @@ class PlayerController extends Notifier<PlayerQueueState> {
     // Ignore stretches too short to be listening (a tap through a queue).
     if (listenedMs < 1000) return;
 
-    _listenSessionId ??= await _db.startListeningSession(track.id);
+    final session = _listenSessionId ??= await _db.startListeningSession(
+      track.id,
+    );
+    if (session == null) return;
+    await _db.saveListenedMs(session, listenedMs);
+    // Only once it is stored, so a failed write is made up by the next one.
     _savedListenedMs = listenedMs;
-    await _db.saveListenedMs(_listenSessionId!, listenedMs);
   }
 
   /// Closes the current session and starts counting again for the next track.
@@ -878,9 +1124,17 @@ class PlayerController extends Notifier<PlayerQueueState> {
 // the whole UI every 100 ms).
 // ---------------------------------------------------------------------------
 
+/// What the notification shows too. Not mpv's own flag, which still says
+/// "playing" while a pause fades out, and "paused" while a file is loading.
 final playingProvider = StreamProvider<bool>((ref) {
   final handler = ref.watch(audioHandlerProvider);
-  return handler.player.stream.playing;
+  return handler.playbackState.map((state) => state.playing).distinct();
+});
+
+/// Progress of a processed copy that playback is waiting for (0 to 1), or
+/// null. See [ElectrowaveAudioHandler.preparing].
+final preparingProvider = StreamProvider<double?>((ref) {
+  return ref.watch(audioHandlerProvider).preparing;
 });
 
 final positionProvider = StreamProvider<Duration>((ref) {

@@ -236,8 +236,10 @@ class BulkActions extends ConsumerWidget {
               case 'remove':
                 for (final t in selected) {
                   await db.softDeleteTrack(t.id);
-                  player.removeTrackFromQueues(t.id);
                 }
+                await player.removeTracksFromQueues({
+                  for (final t in selected) t.id,
+                });
             }
             selection.state = {};
           },

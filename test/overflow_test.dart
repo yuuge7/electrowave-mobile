@@ -1,10 +1,13 @@
+import 'package:drift/native.dart';
 import 'package:electrowave_mobile/core/database/database.dart';
+import 'package:electrowave_mobile/core/database/database_provider.dart';
 import 'package:electrowave_mobile/core/theme/theme.dart';
 import 'package:electrowave_mobile/features/library/providers/browse_providers.dart';
 import 'package:electrowave_mobile/features/library/providers/library_providers.dart';
 import 'package:electrowave_mobile/features/library/views/browse_views.dart';
 import 'package:electrowave_mobile/features/library/views/library_screen.dart';
 import 'package:electrowave_mobile/features/library/views/track_list_screen.dart';
+import 'package:electrowave_mobile/features/library/views/trash_screen.dart';
 import 'package:electrowave_mobile/features/playlists/providers/playlist_providers.dart';
 import 'package:electrowave_mobile/features/playlists/views/playlists_screen.dart';
 import 'package:electrowave_mobile/features/playlists/views/smart_playlist_editor_screen.dart';
@@ -24,6 +27,9 @@ import 'package:electrowave_mobile/features/stats/views/year_review_screen.dart'
 import 'package:electrowave_mobile/features/stats/widgets/listening_heatmap.dart';
 import 'package:electrowave_mobile/features/settings/providers/settings_providers.dart';
 import 'package:electrowave_mobile/features/settings/services/settings_persistence.dart';
+import 'package:electrowave_mobile/shared/widgets/alphabet_list.dart';
+import 'package:electrowave_mobile/shared/widgets/app_shell.dart';
+import 'package:electrowave_mobile/shared/widgets/art_thumb.dart';
 import 'package:electrowave_mobile/shared/widgets/deck_nav_bar.dart';
 import 'package:electrowave_mobile/shared/widgets/mini_player.dart';
 import 'package:electrowave_mobile/shared/widgets/track_context_menu.dart';
@@ -101,6 +107,7 @@ Future<void> _pump(
   Widget home, {
   required Size size,
   double textScale = 1.0,
+  double? preparing,
 }) async {
   tester.view.devicePixelRatio = 1.0;
   tester.view.physicalSize = size;
@@ -115,6 +122,7 @@ Future<void> _pump(
           _track.id,
         ).overrideWith((ref) => Stream.value(_track)),
         playingProvider.overrideWith((ref) => Stream.value(true)),
+        preparingProvider.overrideWith((ref) => Stream.value(preparing)),
         positionProvider.overrideWith(
           (ref) => Stream.value(const Duration(seconds: 61)),
         ),
@@ -295,7 +303,11 @@ Future<void> _pump(
       child: MaterialApp(
         theme: ElectrowaveTheme.build(ElectrowaveTheme.darkScheme),
         home: MediaQuery(
-          data: MediaQueryData(textScaler: TextScaler.linear(textScale)),
+          // The size too: some layouts depend on it, and it defaults to zero.
+          data: MediaQueryData(
+            size: size,
+            textScaler: TextScaler.linear(textScale),
+          ),
           child: home,
         ),
       ),
@@ -335,7 +347,178 @@ const _sizes = <String, Size>{
   'phone': Size(412, 892),
 };
 
+const _landscapeSizes = <String, Size>{
+  'phone on its side': Size(892, 412),
+  'small phone on its side': Size(640, 360),
+  'tiny phone on its side': Size(480, 320),
+};
+
 void main() {
+  group('on its side', () {
+    for (final entry in _landscapeSizes.entries) {
+      for (final scale in const [1.0, 1.3, 2.0]) {
+        final name = '${entry.key} at ${scale}x text';
+
+        testWidgets('now playing fits and shows the cover — $name', (
+          tester,
+        ) async {
+          await _pump(
+            tester,
+            const NowPlayingScreen(),
+            size: entry.value,
+            textScale: scale,
+          );
+
+          expect(find.textContaining('UP NEXT'), findsOneWidget);
+          final cover = tester.getSize(find.byType(ArtThumb).first);
+          expect(cover.shortestSide, greaterThan(100));
+        });
+
+        testWidgets('the library fits and shows a track — $name', (
+          tester,
+        ) async {
+          await _pump(
+            tester,
+            Scaffold(
+              body: const LibraryScreen(),
+              bottomNavigationBar: ShellBar(
+                selectedIndex: 0,
+                onSelected: (_) {},
+              ),
+            ),
+            size: entry.value,
+            textScale: scale,
+          );
+
+          // On screen, not merely built, and not under the bar.
+          final bar = tester.getRect(find.byType(ShellBar));
+          final row = find.descendant(
+            of: find.byType(AlphabetList),
+            matching: find.text(_track.title),
+          );
+          // The chips scroll away with the list on a screen this short.
+          await tester.drag(
+            find.byType(CustomScrollView),
+            const Offset(0, -80),
+          );
+          await tester.pumpAndSettle();
+          expect(row, findsOneWidget);
+          expect(tester.getRect(row).top, lessThan(bar.top));
+        });
+      }
+    }
+
+    testWidgets('the mini player sits beside the navigation', (tester) async {
+      await _pump(
+        tester,
+        Scaffold(
+          bottomNavigationBar: ShellBar(selectedIndex: 0, onSelected: (_) {}),
+        ),
+        size: const Size(892, 412),
+      );
+
+      final player = tester.getRect(find.byType(MiniPlayer));
+      final nav = tester.getRect(find.byType(DeckNavBar));
+      expect(player.right, lessThanOrEqualTo(nav.left));
+    });
+  });
+
+  group('waiting for a processed copy', () {
+    for (final entry in {..._sizes, ..._landscapeSizes}.entries) {
+      testWidgets('fits and says so — ${entry.key}', (tester) async {
+        await _pump(
+          tester,
+          const NowPlayingScreen(),
+          size: entry.value,
+          textScale: 2,
+          preparing: 0.42,
+        );
+        expect(find.textContaining('42%'), findsOneWidget);
+      });
+    }
+
+    testWidgets('shows in the mini player', (tester) async {
+      await _pump(
+        tester,
+        const Scaffold(bottomNavigationBar: MiniPlayer()),
+        size: const Size(412, 892),
+        preparing: 0.42,
+      );
+      expect(find.text('Preparing audio · 42%'), findsOneWidget);
+    });
+  });
+
+  testWidgets('art squeezed to nothing does not throw', (tester) async {
+    await _pump(
+      tester,
+      const SizedBox.shrink(
+        child: ArtThumb(
+          artPath: '/missing.png',
+          size: double.infinity,
+          decodeWidth: 0,
+        ),
+      ),
+      size: const Size(412, 892),
+    );
+  });
+
+  testWidgets('a refused sleep timer keeps the dialog open and says why', (
+    tester,
+  ) async {
+    await _pump(
+      tester,
+      _sheetLauncher(showSleepTimerSheet),
+      size: const Size(412, 892),
+    );
+    await tester.tap(find.text('open'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Custom duration'));
+    await tester.tap(find.text('Custom duration'));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byType(TextField), '0');
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+    expect(find.text('Enter 1 to 1440 minutes'), findsOneWidget);
+
+    await tester.enterText(find.byType(TextField), '5');
+    await tester.pumpAndSettle();
+    expect(find.text('Enter 1 to 1440 minutes'), findsNothing);
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.text('Custom duration'), findsOneWidget);
+  });
+
+  testWidgets('deleting one removed track for good asks first', (
+    tester,
+  ) async {
+    final db = AppDatabase.forTesting(NativeDatabase.memory());
+    addTearDown(db.close);
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          databaseProvider.overrideWithValue(db),
+          deletedTracksProvider.overrideWith((ref) => Stream.value([_track])),
+        ],
+        child: MaterialApp(
+          theme: ElectrowaveTheme.build(ElectrowaveTheme.darkScheme),
+          home: const TrashScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Delete permanently'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Delete permanently?'), findsOneWidget);
+    expect(find.textContaining(_track.title), findsWidgets);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.text('Delete permanently?'), findsNothing);
+  });
+
   group('sheets fit', () {
     for (final entry in _sizes.entries) {
       for (final scale in const [1.0, 1.3, 2.0]) {

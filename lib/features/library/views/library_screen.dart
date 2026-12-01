@@ -6,6 +6,7 @@ import '../../../core/database/database.dart';
 import '../../player/providers/player_providers.dart';
 import '../../playlists/providers/playlist_providers.dart';
 import '../../settings/providers/settings_providers.dart';
+import '../../../shared/widgets/app_shell.dart' show isShortScreen;
 import '../../../shared/widgets/state_views.dart';
 import '../../../shared/widgets/track_tile.dart';
 import '../providers/browse_providers.dart';
@@ -77,9 +78,33 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen>
       }
     });
 
+    // The search field takes the title's place: on a phone held sideways the
+    // full header left no room for a single track.
+    final short = isShortScreen(context);
+    final searchBar = SearchBar(
+      controller: _searchController,
+      hintText: 'Search title, artist, album',
+      leading: const Icon(Icons.search),
+      trailing: [
+        if (searching)
+          IconButton(
+            icon: const Icon(Icons.clear),
+            tooltip: 'Clear search',
+            onPressed: () {
+              _searchController.clear();
+              ref.read(librarySearchInputProvider.notifier).state = '';
+            },
+          ),
+      ],
+      onChanged: (value) =>
+          ref.read(librarySearchInputProvider.notifier).state = value,
+    );
+
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Library'),
+        title: short
+            ? SizedBox(height: 48, child: searchBar)
+            : const Text('Library'),
         actions: [
           IconButton(
             tooltip: 'Reverse sort direction',
@@ -122,32 +147,14 @@ class _LibraryScreenState extends ConsumerState<LibraryScreen>
           ),
         ],
         bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(112),
+          preferredSize: Size.fromHeight(short ? 48 : 112),
           child: Column(
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-                child: SearchBar(
-                  controller: _searchController,
-                  hintText: 'Search title, artist, album',
-                  leading: const Icon(Icons.search),
-                  trailing: [
-                    if (searching)
-                      IconButton(
-                        icon: const Icon(Icons.clear),
-                        tooltip: 'Clear search',
-                        onPressed: () {
-                          _searchController.clear();
-                          ref.read(librarySearchInputProvider.notifier).state =
-                              '';
-                        },
-                      ),
-                  ],
-                  onChanged: (value) =>
-                      ref.read(librarySearchInputProvider.notifier).state =
-                          value,
+              if (!short)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  child: searchBar,
                 ),
-              ),
               TabBar(
                 controller: _tabController,
                 isScrollable: true,
@@ -244,15 +251,24 @@ class _TracksTab extends ConsumerWidget {
             onAddFiles: onAddFiles,
           );
         }
+        final selecting = ref.watch(librarySelectionProvider).isNotEmpty;
+        const shortcuts = [_ShortcutsRow(), Divider(height: 1)];
+        final short = isShortScreen(context);
         return Column(
           children: [
-            if (ref.watch(librarySelectionProvider).isNotEmpty)
-              BulkActions(tracks: tracks)
-            else
-              const _ShortcutsRow(),
-            const Divider(height: 1),
+            if (selecting) ...[
+              BulkActions(tracks: tracks),
+              const Divider(height: 1),
+            ] else if (!short)
+              ...shortcuts,
             Expanded(
               child: AlphabetList(
+                header: short && !selecting
+                    ? const Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: shortcuts,
+                      )
+                    : null,
                 showRail: ref.watch(librarySortProvider) == LibrarySort.title,
                 labels: tracks.map((t) => t.title).toList(),
                 itemBuilder: (context, index) {

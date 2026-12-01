@@ -139,105 +139,138 @@ class NowPlayingScreen extends ConsumerWidget {
           },
           child: SafeArea(
             child: LayoutBuilder(
-              builder: (context, constraints) => Column(
-                children: [
-                  // The art takes whatever the fixed furniture below does
-                  // not, rather than a fraction of the screen with spacers
-                  // around it — that left a dead band between the cover and
-                  // the title on tall phones, and squeezed the counter on
-                  // short ones.
-                  Expanded(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 4, 24, 20),
-                      // Slack belongs above the cover, not between the cover
-                      // and the title that names it.
-                      child: Align(
-                        alignment: Alignment.bottomCenter,
-                        child: AspectRatio(
-                          aspectRatio: 1,
-                          child: _SwipeableArt(
-                            track: track,
-                            onNext: controller.next,
-                            onPrevious: controller.previous,
-                          ),
+              builder: (context, constraints) {
+                final art = AspectRatio(
+                  aspectRatio: 1,
+                  child: _SwipeableArt(
+                    track: track,
+                    onNext: controller.next,
+                    onPrevious: controller.previous,
+                  ),
+                );
+                // Title, counter and keys are fixed furniture that grows with
+                // the text scale. Laid out at the width on offer, then scaled
+                // down when that is too tall for the height on offer.
+                final furniture = LayoutBuilder(
+                  builder: (context, box) => FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: SizedBox(
+                      width: box.maxWidth,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 24),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              track.title,
+                              style: Theme.of(context).textTheme.headlineSmall,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              track.album.isEmpty
+                                  ? track.artist
+                                  : '${track.artist} · ${track.album}',
+                              style: Theme.of(context).textTheme.bodyMedium
+                                  ?.copyWith(color: scheme.onSurfaceVariant),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            _ChainStatus(
+                              settings: settings,
+                              sleepTimer: sleepTimer,
+                            ),
+                            const SizedBox(height: 18),
+                            _Transport(
+                              samples:
+                                  ref.watch(waveformProvider(track)).value ??
+                                  const [],
+                              position: position,
+                              duration: duration,
+                              accent: accent,
+                              onSeek: controller.seek,
+                            ),
+                            const SizedBox(height: 6),
+                            _Controls(
+                              playing: playing,
+                              state: state,
+                              // Deliberately the brand signal, not the
+                              // cover's accent: a control that changes
+                              // colour with the artwork can land on red,
+                              // and a red play button reads as "stop".
+                              accent: tokens.signal,
+                              controller: controller,
+                            ),
+                          ],
                         ),
                       ),
                     ),
                   ),
-                  // Title, counter and keys are fixed furniture that grows
-                  // with the text scale, while the cover above absorbs the
-                  // slack. Past a large accessibility scale on a short phone
-                  // there is no slack left and the column ran off the bottom,
-                  // so cap the furniture and scale it down to fit instead.
-                  ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxHeight: constraints.maxHeight * 0.72,
-                    ),
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: SizedBox(
-                        width: constraints.maxWidth,
+                );
+                final next = _UpNext(
+                  track: upNext,
+                  isManual: state.manualQueue.isNotEmpty,
+                );
+
+                // Stacked on a wide screen, the furniture takes all the
+                // height and leaves the cover none. Side by side, the cover
+                // gets the full height instead.
+                if (constraints.maxWidth > constraints.maxHeight) {
+                  return Row(
+                    children: [
+                      Expanded(
+                        flex: 2,
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 24),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                track.title,
-                                style: Theme.of(
-                                  context,
-                                ).textTheme.headlineSmall,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                track.album.isEmpty
-                                    ? track.artist
-                                    : '${track.artist} · ${track.album}',
-                                style: Theme.of(context).textTheme.bodyMedium
-                                    ?.copyWith(color: scheme.onSurfaceVariant),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              _ChainStatus(
-                                settings: settings,
-                                sleepTimer: sleepTimer,
-                              ),
-                              const SizedBox(height: 18),
-                              _Transport(
-                                samples:
-                                    ref.watch(waveformProvider(track)).value ??
-                                    const [],
-                                position: position,
-                                duration: duration,
-                                accent: accent,
-                                onSeek: controller.seek,
-                              ),
-                              const SizedBox(height: 6),
-                              _Controls(
-                                playing: playing,
-                                state: state,
-                                // Deliberately the brand signal, not the
-                                // cover's accent: a control that changes
-                                // colour with the artwork can land on red,
-                                // and a red play button reads as "stop".
-                                accent: tokens.signal,
-                                controller: controller,
-                              ),
-                            ],
-                          ),
+                          padding: const EdgeInsets.fromLTRB(24, 4, 0, 16),
+                          child: Center(child: art),
+                        ),
+                      ),
+                      Expanded(
+                        flex: 3,
+                        child: Column(
+                          children: [
+                            Expanded(child: Center(child: furniture)),
+                            next,
+                          ],
+                        ),
+                      ),
+                    ],
+                  );
+                }
+
+                return Column(
+                  children: [
+                    // The art takes whatever the fixed furniture below does
+                    // not, rather than a fraction of the screen with spacers
+                    // around it — that left a dead band between the cover and
+                    // the title on tall phones, and squeezed the counter on
+                    // short ones.
+                    Expanded(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(24, 4, 24, 20),
+                        // Slack belongs above the cover, not between the cover
+                        // and the title that names it.
+                        child: Align(
+                          alignment: Alignment.bottomCenter,
+                          child: art,
                         ),
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 14),
-                  _UpNext(
-                    track: upNext,
-                    isManual: state.manualQueue.isNotEmpty,
-                  ),
-                ],
-              ),
+                    // Past a large accessibility scale on a short phone there
+                    // is no slack left and the column ran off the bottom, so
+                    // cap the furniture.
+                    ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxHeight: constraints.maxHeight * 0.72,
+                      ),
+                      child: furniture,
+                    ),
+                    const SizedBox(height: 14),
+                    next,
+                  ],
+                );
+              },
             ),
           ),
         ),
@@ -318,7 +351,15 @@ class _ChainStatus extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final preparing = ref.watch(preparingProvider).value;
     final chips = <Widget>[
+      // First, because it answers why nothing is playing yet.
+      if (preparing != null)
+        StatusChip(
+          label: 'Preparing ${formatPercent(preparing)}',
+          icon: Icons.hourglass_top_rounded,
+          tone: StatusTone.peak,
+        ),
       // Always present, at 1× as much as at 1.75×. Speed is the setting this
       // player gets reached for most and it used to live three taps away in
       // Settings; a chip that only appears once you have already changed it

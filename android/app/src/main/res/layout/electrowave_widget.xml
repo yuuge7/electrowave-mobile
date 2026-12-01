@@ -5,6 +5,7 @@
      varies a lot between devices, so nothing here assumes a fixed card
      height — only the controls keep a fixed size, centred vertically. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     android:id="@+id/widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -60,7 +61,8 @@
         android:padding="9dp"
         android:src="@drawable/ic_widget_previous" />
 
-    <!-- Tinted dark because it sits on the brand-coloured circle. -->
+    <!-- Tinted dark because it sits on the brand-coloured circle. The launcher
+         inflates this layout, and only understands the platform's own tint. -->
     <ImageView
         android:id="@+id/widget_play_pause"
         android:layout_width="46dp"
@@ -69,7 +71,8 @@
         android:contentDescription="@string/widget_play_pause"
         android:padding="11dp"
         android:src="@drawable/ic_widget_play"
-        android:tint="#FF0D1B1E" />
+        android:tint="#FF0D1B1E"
+        tools:ignore="UseAppTint" />
 
     <ImageView
         android:id="@+id/widget_next"

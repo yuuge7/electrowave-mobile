@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:sqlite3/sqlite3.dart' as sqlite;
 
 part 'database.g.dart';
 
@@ -20,6 +22,10 @@ class Tracks extends Table {
   IntColumn get durationMs => integer()();
   TextColumn get albumArtist => text().nullable()();
   IntColumn get fileSize => integer().withDefault(const Constant(0))();
+
+  /// The file's modification time when it was last imported. Negative marks a
+  /// row imported before schema 7 whose artist and cover still need checking
+  /// (see [AppDatabase.tracksNeedingRepair]); the magnitude is the real time.
   IntColumn get fileModifiedMs => integer().withDefault(const Constant(0))();
   IntColumn get rating => integer().withDefault(const Constant(0))();
   RealColumn get replayGainDb => real().nullable()();
@@ -97,6 +103,39 @@ class PlaylistTracks extends Table {
 
 enum LibrarySort { title, artist, dateAdded, playCount }
 
+/// What identifies an album everywhere one is linked to: its name, plus the
+/// album artist when the files carry that tag. Every link has to use this —
+/// the name alone only finds the tracks *without* an album artist.
+String albumKey(String album, String? albumArtist) =>
+    albumArtist == null ? album : '$album\u001f$albumArtist';
+
+/// A track row that stopped existing: merged into [to], or deleted for good
+/// when [to] is null. Anything holding on to the old id has to follow it.
+class TrackIdChange {
+  const TrackIdChange(this.from, this.to);
+
+  final int from;
+  final int? to;
+}
+
+/// Corrections for one row an older importer got wrong. Absent fields were
+/// right, or were changed by the user since, and stay as they are.
+class TrackRepair {
+  const TrackRepair({
+    required this.trackId,
+    required this.fileModifiedMs,
+    this.artist = const Value.absent(),
+    this.albumArtist = const Value.absent(),
+    this.albumArtPath = const Value.absent(),
+  });
+
+  final int trackId;
+  final int fileModifiedMs;
+  final Value<String> artist;
+  final Value<String?> albumArtist;
+  final Value<String?> albumArtPath;
+}
+
 /// Album/artist grouping row, aggregated straight from the tracks table —
 /// there are no separate album/artist tables, so identity is the name text.
 class AlbumSummary {
@@ -110,7 +149,7 @@ class AlbumSummary {
   });
 
   final String? albumArtist;
-  String get key => albumArtist == null ? album : '$album\u001f$albumArtist';
+  String get key => albumKey(album, albumArtist);
   final String album;
 
   /// Album artist, taken as the most common artist on the album.
@@ -268,6 +307,9 @@ const String kDatabaseFileName = 'electrowave.db';
 /// What the scanner and the tag editor store for a track with no artist.
 const String kUnknownArtist = 'Unknown artist';
 
+/// The same for a track with no album.
+const String kUnknownAlbum = 'Unknown album';
+
 Future<File> databaseFile() async {
   final dir = await getApplicationDocumentsDirectory();
   return File(p.join(dir.path, kDatabaseFileName));
@@ -288,13 +330,35 @@ class AppDatabase extends _$AppDatabase {
 
   AppDatabase.forTesting(super.e);
 
+  final _trackIdChanges = StreamController<TrackIdChange>.broadcast();
+
+  /// Rows that were merged or deleted, announced once the change is committed.
+  Stream<TrackIdChange> get trackIdChanges => _trackIdChanges.stream;
+
+  void _announce(Iterable<TrackIdChange> changes) {
+    if (_trackIdChanges.isClosed) return;
+    changes.forEach(_trackIdChanges.add);
+  }
+
   @override
-  int get schemaVersion => 6;
+  Future<void> close() async {
+    await _trackIdChanges.close();
+    await super.close();
+  }
+
+  @override
+  int get schemaVersion => 7;
 
   @override
   MigrationStrategy get migration => MigrationStrategy(
     onCreate: (m) => m.createAll(),
-    beforeOpen: (_) => _ensureIndexes(),
+    beforeOpen: (_) async {
+      await _ensureIndexes();
+      // Off by default in SQLite, and per connection. Without it a play booked
+      // against a row that has just gone leaves a dangling reference, which
+      // the startup check then refuses to open.
+      await customStatement('PRAGMA foreign_keys = ON');
+    },
     onUpgrade: (m, from, to) async {
       if (from < 2) {
         await m.addColumn(tracks, tracks.isFavorite);
@@ -330,6 +394,17 @@ class AppDatabase extends _$AppDatabase {
         ]) {
           await m.addColumn(tracks, column);
         }
+      }
+      if (from < 7) {
+        // Same tables, different contents. Earlier imports stored an MP3's
+        // album artist as its artist, shared cover files between unrelated
+        // albums, and read a missing year as 0. The year is fixed right here;
+        // the rest needs the files, so those rows are only marked.
+        await customStatement(
+          'UPDATE tracks SET file_modified_ms = -file_modified_ms '
+          'WHERE file_modified_ms > 0',
+        );
+        await customStatement('UPDATE tracks SET year = NULL WHERE year <= 0');
       }
     },
   );
@@ -375,9 +450,17 @@ class AppDatabase extends _$AppDatabase {
   static QueryExecutor _openConnection() {
     return LazyDatabase(() async {
       final file = await databaseFile();
-      return NativeDatabase.createInBackground(file);
+      return NativeDatabase.createInBackground(
+        file,
+        setup: _configureConnection,
+      );
     });
   }
+
+  /// The weekly backup reads the database over its own connection. Wait for it
+  /// instead of failing the write that happens to overlap with it.
+  static void _configureConnection(sqlite.Database raw) =>
+      raw.execute('PRAGMA busy_timeout = 5000');
 
   // -------------------------------------------------------------------------
   // Library
@@ -481,8 +564,9 @@ class AppDatabase extends _$AppDatabase {
   /// The row is looked up by path first and by song second — see [_sameSong].
   /// A renamed file arrives under a path the library has never seen, and
   /// matching it to its old row is what keeps its plays and playlists.
-  Future<int> upsertScannedTrack(TracksCompanion entry) {
-    return transaction(() async {
+  Future<int> upsertScannedTrack(TracksCompanion entry) async {
+    final merges = <TrackIdChange>[];
+    final id = await transaction(() async {
       final byPath = await trackByPath(entry.filePath.value);
       if (byPath == null) {
         final filename = p.basename(entry.filePath.value);
@@ -512,8 +596,11 @@ class AppDatabase extends _$AppDatabase {
         }
       }
       final twins = await _sameSong(
-        entry.title.value,
-        entry.artist.value,
+        title: entry.title.value,
+        artist: entry.artist.value,
+        album: entry.album.value,
+        durationMs: entry.durationMs.value,
+        filePath: entry.filePath.value,
         exceptId: byPath?.id,
       );
       if (byPath == null && twins.isEmpty) {
@@ -548,9 +635,12 @@ class AppDatabase extends _$AppDatabase {
 
       for (final twin in byPath == null ? twins.skip(1) : twins) {
         await _foldTrack(twin, into: keeper.id);
+        merges.add(TrackIdChange(twin.id, keeper.id));
       }
       return keeper.id;
     });
+    _announce(merges);
+    return id;
   }
 
   /// Backfill duration for formats where tag reading couldn't provide one
@@ -577,8 +667,9 @@ class AppDatabase extends _$AppDatabase {
     Value<int?> trackNumber = const Value.absent(),
     Value<int?> discNumber = const Value.absent(),
     Value<int?> year = const Value.absent(),
-  }) {
-    return transaction(() async {
+  }) async {
+    final merges = <TrackIdChange>[];
+    await transaction(() async {
       await (update(tracks)..where((t) => t.id.equals(trackId))).write(
         TracksCompanion(
           albumArtist: albumArtist,
@@ -594,17 +685,77 @@ class AppDatabase extends _$AppDatabase {
 
       // Retagging can turn a row into a song the library already holds — how
       // a renamed file with no tags of its own meets its old entry.
-      final edited = await trackById(trackId);
-      if (edited == null) return;
-      final twins = await _sameSong(
-        edited.title,
-        edited.artist,
-        exceptId: trackId,
+      merges.addAll(await _foldTwinsInto(trackId));
+    });
+    _announce(merges);
+  }
+
+  Future<List<TrackIdChange>> _foldTwinsInto(int trackId) async {
+    final track = await trackById(trackId);
+    if (track == null) return const [];
+    final twins = await _sameSong(
+      title: track.title,
+      artist: track.artist,
+      album: track.album,
+      durationMs: track.durationMs,
+      filePath: track.filePath,
+      exceptId: trackId,
+    );
+    for (final twin in twins) {
+      await _foldTrack(twin, into: trackId);
+    }
+    return [for (final twin in twins) TrackIdChange(twin.id, trackId)];
+  }
+
+  /// Remember what [path] looks like on disk after this app wrote to it, so
+  /// the next scan does not take that write for someone else's edit.
+  Future<void> updateTrackFingerprint(
+    int trackId,
+    String path, {
+    required int fileSize,
+    required int fileModifiedMs,
+  }) =>
+      (update(
+        tracks,
+      )..where((t) => t.id.equals(trackId) & t.filePath.equals(path))).write(
+        TracksCompanion(
+          fileSize: Value(fileSize),
+          fileModifiedMs: Value(fileModifiedMs),
+        ),
       );
-      for (final twin in twins) {
-        await _foldTrack(twin, into: trackId);
+
+  // -------------------------------------------------------------------------
+  // Repairing rows from older importers
+  // -------------------------------------------------------------------------
+
+  /// Rows imported before schema 7, not checked against their file since.
+  Future<List<Track>> tracksNeedingRepair() => (select(
+    tracks,
+  )..where((t) => t.fileModifiedMs.isSmallerThanValue(0))).get();
+
+  /// Apply [repairs] together, so a whole batch refreshes the library once.
+  Future<void> applyTrackRepairs(List<TrackRepair> repairs) async {
+    final merges = <TrackIdChange>[];
+    await transaction(() async {
+      for (final repair in repairs) {
+        final changed =
+            await (update(
+              tracks,
+            )..where((t) => t.id.equals(repair.trackId))).write(
+              TracksCompanion(
+                artist: repair.artist,
+                albumArtist: repair.albumArtist,
+                albumArtPath: repair.albumArtPath,
+                fileModifiedMs: Value(repair.fileModifiedMs),
+              ),
+            );
+        // The right artist can reveal that this row was a song all along.
+        if (changed > 0 && repair.artist.present) {
+          merges.addAll(await _foldTwinsInto(repair.trackId));
+        }
       }
     });
+    _announce(merges);
   }
 
   // -------------------------------------------------------------------------
@@ -613,16 +764,27 @@ class AppDatabase extends _$AppDatabase {
   //
   // A path identifies a file, not a song: rename the file and the same song
   // turns up under a path nobody has seen. Title + artist is what survives
-  // that, so rows agreeing on both are one song and get folded together.
+  // that, so it decides which rows are *candidates* for being one song.
+  //
+  // It cannot decide alone. A studio take and a live one share both, and
+  // folding those hides music the user owns. Two rows are one song when their
+  // length agrees too, and either the album does or one of the files is gone
+  // (which is what a rename looks like).
 
-  /// Rows holding the song [title] by [artist], oldest first.
+  /// Two encodes of one recording differ by padding, not by seconds.
+  static const _sameLengthMs = 2000;
+
+  /// Rows holding the song described, same-album matches first, then oldest.
   ///
   /// A missing artist tag is not an artist: two untagged files both called
   /// "Intro" share a filename and nothing else, so the placeholder never
   /// matches.
-  Future<List<Track>> _sameSong(
-    String title,
-    String artist, {
+  Future<List<Track>> _sameSong({
+    required String title,
+    required String artist,
+    required String album,
+    required int durationMs,
+    required String filePath,
     int? exceptId,
   }) async {
     if (artist == kUnknownArtist) return const [];
@@ -636,7 +798,25 @@ class AppDatabase extends _$AppDatabase {
     if (exceptId != null) {
       query.where((t) => t.id.equals(exceptId).not());
     }
-    return query.get();
+    final candidates = await query.get();
+    if (candidates.isEmpty) return const [];
+
+    final onDisk = await File(filePath).exists();
+    final sameAlbum = <Track>[], moved = <Track>[];
+    for (final row in candidates) {
+      // 0 means the length was never read, which says nothing either way.
+      final sameLength =
+          row.durationMs == 0 ||
+          durationMs == 0 ||
+          (row.durationMs - durationMs).abs() < _sameLengthMs;
+      if (!sameLength) continue;
+      if (row.album.toLowerCase() == album.toLowerCase()) {
+        sameAlbum.add(row);
+      } else if (!onDisk || !await File(row.filePath).exists()) {
+        moved.add(row);
+      }
+    }
+    return [...sameAlbum, ...moved];
   }
 
   /// Fold [from] into the row [into]: its plays, listening time, playlist
@@ -795,7 +975,11 @@ class AppDatabase extends _$AppDatabase {
 
     if (search.trim().isNotEmpty) {
       final needle = '%${search.trim()}%';
-      query.where(tracks.album.like(needle) | tracks.artist.like(needle));
+      query.where(
+        tracks.album.like(needle) |
+            tracks.artist.like(needle) |
+            tracks.albumArtist.like(needle),
+      );
     }
 
     return query.map((row) {
@@ -981,6 +1165,7 @@ class AppDatabase extends _$AppDatabase {
       )..where((s) => s.trackId.equals(trackId))).go();
       await (delete(tracks)..where((t) => t.id.equals(trackId))).go();
     });
+    _announce([TrackIdChange(trackId, null)]);
   }
 
   Future<int> emptyTrash() async {
@@ -997,18 +1182,22 @@ class AppDatabase extends _$AppDatabase {
   // Play tracking
   // -------------------------------------------------------------------------
 
+  /// Does nothing when the track is gone: the player can be a moment behind a
+  /// delete or a merge.
   Future<void> recordPlay(int trackId) async {
     await transaction(() async {
+      final countExpr = tracks.totalPlayCount + const Constant(1);
+      final found = await (update(tracks)..where((t) => t.id.equals(trackId)))
+          .write(
+            TracksCompanion.custom(
+              totalPlayCount: countExpr,
+              lastPlayed: currentDateAndTime,
+            ),
+          );
+      if (found == 0) return;
       await into(
         playbackHistory,
       ).insert(PlaybackHistoryCompanion(trackId: Value(trackId)));
-      final countExpr = tracks.totalPlayCount + const Constant(1);
-      await (update(tracks)..where((t) => t.id.equals(trackId))).write(
-        TracksCompanion.custom(
-          totalPlayCount: countExpr,
-          lastPlayed: currentDateAndTime,
-        ),
-      );
     });
   }
 
@@ -1029,9 +1218,13 @@ class AppDatabase extends _$AppDatabase {
 
   /// Opens a row for the stretch of [trackId] about to be played and returns
   /// its id; the caller tops up [saveListenedMs] as audio actually comes out.
-  Future<int> startListeningSession(int trackId) => into(
-    listeningSessions,
-  ).insert(ListeningSessionsCompanion(trackId: Value(trackId)));
+  /// Null when the track no longer exists.
+  Future<int?> startListeningSession(int trackId) => transaction(() async {
+    if (await trackById(trackId) == null) return null;
+    return into(
+      listeningSessions,
+    ).insert(ListeningSessionsCompanion(trackId: Value(trackId)));
+  });
 
   /// Absolute value, not a delta — the caller owns the running total, so a
   /// dropped write costs precision rather than corrupting the count.

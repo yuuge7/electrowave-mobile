@@ -206,6 +206,7 @@ class ElectrowaveApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     ref.watch(libraryPreferencesProvider);
+    ref.watch(libraryRepairProvider);
     ref.watch(platformBootstrapProvider);
     final settings = ref.watch(settingsControllerProvider);
 

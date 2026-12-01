@@ -147,7 +147,7 @@ void main() {
               ),
             );
         await db.recordPlay(a);
-        final session = await db.startListeningSession(b);
+        final session = (await db.startListeningSession(b))!;
         await db.saveListenedMs(session, 90000);
         Future<List<Track>> query(
           List<SmartRule> rules, {

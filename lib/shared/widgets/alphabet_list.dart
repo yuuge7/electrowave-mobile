@@ -9,7 +9,11 @@ class AlphabetList extends StatefulWidget {
     required this.itemBuilder,
     this.itemExtent = 76,
     this.showRail = true,
+    this.header,
   });
+
+  /// Scrolls away with the rows, for screens too short to keep it in view.
+  final Widget? header;
   final List<String> labels;
   final IndexedWidgetBuilder itemBuilder;
   final double itemExtent;
@@ -20,6 +24,16 @@ class AlphabetList extends StatefulWidget {
 
 class _AlphabetListState extends State<AlphabetList> {
   final _scroll = ScrollController();
+  final _headerKey = GlobalKey();
+
+  void _jumpToRow(int row, double extent) {
+    if (!_scroll.hasClients) return;
+    final header = _headerKey.currentContext?.size?.height ?? 0;
+    _scroll.jumpTo(
+      (header + row * extent).clamp(0, _scroll.position.maxScrollExtent),
+    );
+  }
+
   @override
   void dispose() {
     _scroll.dispose();
@@ -42,11 +56,19 @@ class _AlphabetListState extends State<AlphabetList> {
     return Row(
       children: [
         Expanded(
-          child: ListView.builder(
+          child: CustomScrollView(
             controller: _scroll,
-            itemExtent: extent,
-            itemCount: widget.labels.length,
-            itemBuilder: widget.itemBuilder,
+            slivers: [
+              if (widget.header != null)
+                SliverToBoxAdapter(
+                  child: KeyedSubtree(key: _headerKey, child: widget.header!),
+                ),
+              SliverFixedExtentList.builder(
+                itemExtent: extent,
+                itemCount: widget.labels.length,
+                itemBuilder: widget.itemBuilder,
+              ),
+            ],
           ),
         ),
         if (widget.labels.length > 20 && widget.showRail)
@@ -61,12 +83,7 @@ class _AlphabetListState extends State<AlphabetList> {
                       (d.localPosition.dy / c.maxHeight * letters.length)
                           .floor()
                           .clamp(0, letters.length - 1);
-                  _scroll.jumpTo(
-                    (letters.values.elementAt(index) * extent).clamp(
-                      0,
-                      _scroll.position.maxScrollExtent,
-                    ),
-                  );
+                  _jumpToRow(letters.values.elementAt(index), extent);
                 },
                 child: Column(
                   children: [
@@ -76,16 +93,7 @@ class _AlphabetListState extends State<AlphabetList> {
                           label: 'Jump to ${e.key}',
                           button: true,
                           child: InkWell(
-                            onTap: () {
-                              if (_scroll.hasClients) {
-                                _scroll.jumpTo(
-                                  (e.value * extent).clamp(
-                                    0,
-                                    _scroll.position.maxScrollExtent,
-                                  ),
-                                );
-                              }
-                            },
+                            onTap: () => _jumpToRow(e.value, extent),
                             child: Center(
                               child: Text(
                                 e.key,

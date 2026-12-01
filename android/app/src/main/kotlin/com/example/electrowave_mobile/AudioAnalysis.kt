@@ -4,6 +4,8 @@ import android.media.*
 import java.nio.ByteOrder
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.*
 
 /** Streaming PCM analysis: bounded waveform and BS.1770 K-weighted,
@@ -27,20 +29,28 @@ object AudioAnalysis {
         val h=tan(PI*38.13547087602444/rate);val hq=0.5003270373238773;val hd=1+h/hq+h*h
         return shelf to Biquad(doubleArrayOf(1.0,-2.0,1.0),doubleArrayOf(1.0,2*(h*h-1)/hd,(1-h/hq+h*h)/hd))
     }
-    fun crossfeed(path:String,cache:File,mix:Boolean=true):String {
+    /** Bumped to cancel: a render stops when this is no longer the number it started with. */
+    val renderRequest=AtomicInteger()
+    /** Progress of the running render, 0 to 1. */
+    @Volatile var renderProgress=0.0
+        private set
+
+    fun crossfeed(path:String,cache:File,mix:Boolean=true,request:Int=renderRequest.get()):String {
+        if(request!=renderRequest.get()) throw CancellationException()
+        renderProgress=0.0
         cache.mkdirs()
         val source=File(path)
         val key=MessageDigest.getInstance("SHA-256").digest((path+":"+mix+":"+source.length()+":"+source.lastModified()).toByteArray()).joinToString(""){"%02x".format(it)}
         val output=File(cache,"$key.flac")
         if(output.exists()) {output.setLastModified(System.currentTimeMillis());return output.path}
         val temporary=File(cache,"$key.tmp")
-        try {analyze(path,temporary,mix);check(temporary.renameTo(output)) {"Could not save crossfeed cache"}}
+        try {analyze(path,temporary,mix,request);check(temporary.renameTo(output)) {"Could not save crossfeed cache"}}
         finally {temporary.delete()}
         // Keep a small working set. It contains derived audio only.
         cache.listFiles()?.filter{it.extension=="flac"}?.sortedByDescending{it.lastModified()}?.drop(5)?.forEach{it.delete()}
         return output.path
     }
-    fun analyze(path:String,render:File?=null,mix:Boolean=true):Map<String,Any> {
+    fun analyze(path:String,render:File?=null,mix:Boolean=true,request:Int?=null):Map<String,Any> {
         val extractor=MediaExtractor();var codec:MediaCodec?=null
         var rendered:PcmFlacWriter?=null
         var lowLeft=0.0;var lowRight=0.0
@@ -54,6 +64,9 @@ object AudioAnalysis {
             val decoder=MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!);codec=decoder
             decoder.configure(format,null,null,0);decoder.start()
             var channels=format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);var rate=format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            // Known up front for a steady sample rate. Refuse now rather than minutes
+            // in; the writer still enforces the limit itself.
+            if(render!=null) check(duration/1_000_000.0*rate*PcmFlacWriter.BYTES_PER_FRAME<=PcmFlacWriter.MAX_BYTES) {"Derived audio would exceed the 512 MB working limit"}
             var encoding=AudioFormat.ENCODING_PCM_16BIT
             var bank=Array(channels){filters(rate)}
             val peaks=DoubleArray(256);var peak=0.0
@@ -61,6 +74,7 @@ object AudioAnalysis {
             var inputDone=false;var outputDone=false;val info=MediaCodec.BufferInfo()
             var lastOutput=System.currentTimeMillis()
             while(!outputDone) {
+                if(request!=null && request!=renderRequest.get()) throw CancellationException()
                 check(System.currentTimeMillis()-lastOutput<30_000) { "Decoder timed out" }
                 if(!inputDone) {
                     val i=decoder.dequeueInputBuffer(10_000)
@@ -84,6 +98,7 @@ object AudioAnalysis {
                     val width=when(encoding){AudioFormat.ENCODING_PCM_FLOAT,22->4;21->3;AudioFormat.ENCODING_PCM_8BIT->1;else->2}
                     var frameIndex=0
                     if(render!=null && rendered==null) rendered=PcmFlacWriter(render,rate)
+                    if(render!=null) renderProgress=(info.presentationTimeUs.toDouble()/duration).coerceIn(0.0,1.0)
                     val alpha=1-exp(-2*PI*700/rate)
                     while(buffer.remaining()>=channels*width) {
                         var energy=0.0;var amplitude=0.0;var left=0.0;var right=0.0

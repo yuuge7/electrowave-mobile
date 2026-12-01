@@ -14,11 +14,13 @@ import 'core/database/database.dart';
 import 'core/database/database_provider.dart';
 import 'features/player/providers/player_providers.dart';
 import 'features/player/services/audio_handler.dart';
+import 'features/player/services/mpv_orphan.dart';
 import 'features/settings/services/backup_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await LocalLog.initialize();
+  await MpvOrphan.cleanUp();
   MediaKit.ensureInitialized();
   await bootstrap();
 }
@@ -31,7 +33,7 @@ Future<void> bootstrap() async {
     final importApplied = await BackupService.applyStagedImportIfAny();
 
     final file = await databaseFile();
-    if (await file.exists()) BackupService.validateDatabase(file.path);
+    if (await file.exists()) BackupService.prepareLiveDatabase(file.path);
     final database = AppDatabase();
     opening = database;
     await database.customSelect('SELECT 1').get();
@@ -91,14 +93,16 @@ Future<void> backupWorker() async {
   try {
     await LocalLog.initialize();
     final uri = await worker.invokeMethod<String>('config');
-    if (uri != null) {
+    final file = await databaseFile();
+    if (uri != null && await file.exists()) {
+      BackupService.prepareLiveDatabase(file.path);
       db = AppDatabase();
       final bytes = await BackupService(db).createBackup();
       await worker.invokeMethod('write', {'uri': uri, 'bytes': bytes});
       final dir = await getApplicationSupportDirectory();
-      final file = File('${dir.path}/last_automatic.ewbackup.tmp');
-      await file.writeAsBytes(bytes, flush: true);
-      await file.rename('${dir.path}/last_automatic.ewbackup');
+      final latest = File('${dir.path}/last_automatic.ewbackup.tmp');
+      await latest.writeAsBytes(bytes, flush: true);
+      await latest.rename('${dir.path}/last_automatic.ewbackup');
     }
     success = true;
   } catch (e, s) {

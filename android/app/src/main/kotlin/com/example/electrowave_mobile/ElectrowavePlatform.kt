@@ -14,11 +14,17 @@ import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.FlutterInjector
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 
 class ElectrowavePlatform(private val activity: MainActivity, private val channel:MethodChannel) {
     private var folderResult:MethodChannel.Result?=null
-    private val executor=Executors.newSingleThreadExecutor()
+    /** Shared by the process: one of these is made for every activity, and their threads would outlive it. */
+    private companion object {
+        val executor=Executors.newSingleThreadExecutor()
+        /** Apart from [executor]: playback waits for renders, and must not queue behind a ReplayGain run. */
+        val renderExecutor=Executors.newSingleThreadExecutor()
+    }
     init {
         channel.setMethodCallHandler { call,result ->
             try { when(call.method) {
@@ -51,8 +57,20 @@ class ElectrowavePlatform(private val activity: MainActivity, private val channe
                     executor.execute { try { BackupFiles.write(activity,uri,bytes);activity.runOnUiThread{result.success(null)} } catch(e:Exception){activity.runOnUiThread{result.error("backup",e.message,null)}} }
                 }
                 "crossfeedFile" -> {val path=call.argument<String>("path")!!
-                    executor.execute {try{val rendered=AudioAnalysis.crossfeed(path,File(activity.cacheDir,"crossfeed"),call.argument<Boolean>("mix") ?: true);activity.runOnUiThread{result.success(rendered)}}catch(e:Exception){activity.runOnUiThread{result.error("crossfeed",e.message,null)}}}
+                    val mix=call.argument<Boolean>("mix") ?: true;val request=AudioAnalysis.renderRequest.get()
+                    renderExecutor.execute {
+                        try {
+                            val rendered=AudioAnalysis.crossfeed(path,File(activity.cacheDir,"crossfeed"),mix,request)
+                            activity.runOnUiThread{result.success(rendered)}
+                        } catch(e:CancellationException) {
+                            activity.runOnUiThread{result.error("cancelled",null,null)}
+                        } catch(e:Exception) {
+                            activity.runOnUiThread{result.error("crossfeed",e.message,null)}
+                        }
+                    }
                 }
+                "cancelRenders" -> {AudioAnalysis.renderRequest.incrementAndGet();result.success(null)}
+                "renderProgress" -> result.success(AudioAnalysis.renderProgress)
                 "analyze" -> { val path=call.argument<String>("path")!!
                     executor.execute { try { val data=AudioAnalysis.analyze(path);activity.runOnUiThread{result.success(data)} } catch(e:Exception){activity.runOnUiThread{result.error("decode",e.message,null)}} }
                 }

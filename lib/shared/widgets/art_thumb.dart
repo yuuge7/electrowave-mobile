@@ -51,7 +51,8 @@ class ArtThumb extends StatelessWidget {
         width: size,
         height: size,
         fit: BoxFit.cover,
-        cacheWidth: (logicalSize * mq.devicePixelRatio).round(),
+        // Never 0, which Image rejects: a squeezed layout can leave no room.
+        cacheWidth: math.max(1, (logicalSize * mq.devicePixelRatio).round()),
         errorBuilder: (_, _, _) => _Placeholder(
           seed: seed,
           iconSize: iconSize,

@@ -12,6 +12,11 @@ import 'package:media_kit/media_kit.dart' hide Track;
 import '../../../core/database/database.dart';
 import '../../../core/services/local_log.dart';
 import '../../settings/services/settings_persistence.dart';
+import 'mpv_orphan.dart';
+
+/// A playable file for a track, and whether it is the plain original because
+/// the processed copy the settings call for could not be made.
+typedef _Source = ({String uri, bool fellBack});
 
 double? _readEmbeddedGain((String, bool) input) {
   try {
@@ -44,8 +49,16 @@ double? _readEmbeddedGain((String, bool) input) {
 class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
   ElectrowaveAudioHandler() {
     _player = Player();
+    unawaited(MpvOrphan.remember(_player));
     _wireStreams();
-    _player.stream.error.listen((error) => LocalLog.record(error));
+    _player.stream.error.listen((error) {
+      LocalLog.record(error);
+      // Usually harmless, but it may be the file giving out part-way.
+      final track = _currentTrack;
+      if (track != null) {
+        unawaited(_watchForLoadFailure(track, _loadGeneration));
+      }
+    });
     unawaited(_configureSession());
   }
 
@@ -59,34 +72,175 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
   /// Fired when the current file finished playing.
   Future<void> Function()? onCompleted;
 
-  String? _stagedUri;
-  Future<String> _audioSource(Track track) async {
-    final mix =
-        _audioSettings?.crossfeed == true && _audioSettings?.mono != true;
-    final convert =
-        _audioSettings?.eqEnabled == true &&
-        track.filePath.toLowerCase().endsWith('.wav');
-    if (!Platform.isAndroid || (!mix && !convert)) return track.filePath;
-    return await const MethodChannel(
-          'electrowave/platform',
-        ).invokeMethod<String>('crossfeedFile', {
-          'path': track.filePath,
-          'mix': mix,
-        }) ??
-        track.filePath;
+  /// Fired when a file turned out not to be playable. The second argument is
+  /// whether it was meant to be playing, or only being loaded.
+  Future<void> Function(Track track, bool wantedToPlay)? onLoadFailed;
+
+  /// Something the listener should be told about.
+  void Function(String message)? onNotice;
+
+  // ---------------------------------------------------------------------------
+  // What is loaded, and what was asked for
+  // ---------------------------------------------------------------------------
+
+  /// Bumped by every [loadTrack]. A load that finds its number stale was
+  /// overtaken by a newer one and must not touch the player any more.
+  int _loadGeneration = 0;
+
+  /// Bumped by every play, pause, load and stop. A fade that finds its number
+  /// stale was overtaken by a newer command, which now owns the outcome.
+  int _command = 0;
+
+  /// The last thing asked for. While a file is loading there is nothing to
+  /// play or pause yet, so this is what decides once it has loaded.
+  bool _wantsToPlay = false;
+
+  /// True until a load has finished, including any seek it starts with.
+  bool _opening = false;
+
+  /// Where the file being loaded will start. mpv's own position still belongs
+  /// to the previous file until then.
+  Duration _startAt = Duration.zero;
+
+  /// The current file could not be played; the next play tries it again.
+  bool _loadFailed = false;
+
+  /// Fading out towards a pause. mpv is still running, but for everyone else
+  /// playback is already paused — otherwise a second press during the fade
+  /// reads "playing" and pauses again instead of resuming.
+  bool _fadingOut = false;
+
+  /// After [stop], stray player events must not bring the notification back.
+  bool _stopped = false;
+
+  Track? _currentTrack;
+
+  // ---------------------------------------------------------------------------
+  // Processed copies (crossfeed, and EQ on WAV)
+  // ---------------------------------------------------------------------------
+
+  static const _platform = MethodChannel('electrowave/platform');
+
+  /// Copies that could not be made this session, so the same long render is
+  /// not attempted again just to fail the same way.
+  final _unrenderable = <String>{};
+
+  /// The current WAV plays unprocessed although EQ is on. The bundled libmpv
+  /// cannot run the EQ filters on it: the chain would fail and end the file.
+  bool _eqBypassed = false;
+
+  final _preparing = StreamController<double?>.broadcast();
+  double? _preparingNow;
+
+  /// Progress of the copy playback is waiting for, 0 to 1; null when it is
+  /// not waiting for one.
+  Stream<double?> get preparing async* {
+    yield _preparingNow;
+    yield* _preparing.stream;
   }
 
+  void _setPreparing(double? progress) {
+    if (_preparingNow == progress || _preparing.isClosed) return;
+    _preparing.add(_preparingNow = progress);
+  }
+
+  /// Which processed copy [settings] call for: with crossfeed mixed in, a
+  /// plain conversion, or (null) none — the file plays as it is.
+  static bool? _renderWithMix(Track track, AppSettings? settings) {
+    if (!Platform.isAndroid || settings == null) return null;
+    if (settings.crossfeed && !settings.mono) return true;
+    final isWav = track.filePath.toLowerCase().endsWith('.wav');
+    return settings.eqEnabled && isWav ? false : null;
+  }
+
+  Future<void> _cancelRenders() async {
+    try {
+      await _platform.invokeMethod<void>('cancelRenders');
+    } on MissingPluginException {
+      // No activity has attached its channel yet, so nothing is rendering.
+    }
+  }
+
+  /// The file to hand mpv for [track], rendering a processed copy if needed.
+  /// Null when the render was cancelled because playback moved on.
+  Future<_Source?> _audioSource(Track track, {bool report = false}) async {
+    final mix = _renderWithMix(track, _audioSettings);
+    if (mix == null) return (uri: track.filePath, fellBack: false);
+    final key = '$mix:${track.filePath}';
+    final load = _loadGeneration;
+    _Source original() {
+      if (report && load == _loadGeneration) {
+        onNotice?.call(
+          '${mix ? 'Crossfeed' : 'EQ'} isn’t available for ${track.title} — '
+          'playing the original',
+        );
+      }
+      return (uri: track.filePath, fellBack: true);
+    }
+
+    if (_unrenderable.contains(key)) return original();
+
+    Timer? poll;
+    if (report) {
+      // Copies already made come back at once; only a real wait is shown.
+      poll = Timer.periodic(const Duration(milliseconds: 400), (_) async {
+        try {
+          final progress = await _platform.invokeMethod<double>(
+            'renderProgress',
+          );
+          if ((poll?.isActive ?? false) && load == _loadGeneration) {
+            _setPreparing(progress ?? 0);
+          }
+        } catch (_) {
+          // Only a progress display; the render reports its own failure.
+        }
+      });
+    }
+    try {
+      final rendered = await _platform.invokeMethod<String>('crossfeedFile', {
+        'path': track.filePath,
+        'mix': mix,
+      });
+      if (rendered != null) return (uri: rendered, fellBack: false);
+    } on PlatformException catch (e, s) {
+      if (e.code == 'cancelled') return null;
+      LocalLog.record(e, s);
+      _unrenderable.add(key);
+    } on MissingPluginException catch (e, s) {
+      // Started without the activity (a media button): no renderer to ask, but
+      // there may be one later, so this is not remembered.
+      LocalLog.record(e, s);
+    } finally {
+      poll?.cancel();
+      if (report && load == _loadGeneration) _setPreparing(null);
+    }
+    return original();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Gapless successor
+  // ---------------------------------------------------------------------------
+
+  String? _stagedUri;
   Track? _stagedNext;
-  Track? _currentTrack;
+
+  /// The successor a copy is being rendered for, if any.
+  int? _stagingId;
   Future<void> _gaplessWork = Future.value();
-  bool _opening = false;
   bool _gaplessAdvancing = false;
   Future<void> Function(Track)? onGaplessAdvanced;
   Future<void> prepareNext(Track? next) {
+    if (_stagingId != null && _stagingId != next?.id) {
+      unawaited(_cancelRenders());
+    }
     _gaplessWork = _gaplessWork
         .then((_) async {
           if (_opening) return;
-          if (_stagedNext?.id == next?.id) return;
+          // Without its EQ the chain on this file is not the one the next
+          // file needs, and it cannot change mid-transition.
+          final wanted = _eqBypassed ? null : next;
+          if (_stagedNext?.id == wanted?.id) return;
+          final load = _loadGeneration;
           // Only one successor is ever given to mpv. Dart retains queue ownership.
           final medias = _player.state.playlist.medias;
           for (
@@ -96,22 +250,38 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
           ) {
             await _player.remove(i);
           }
-          _stagedNext = next;
-          if (next != null) {
-            _stagedUri = await _audioSource(next);
-            await _player.add(Media(_stagedUri!));
-          } else {
-            _stagedUri = null;
+          _stagedNext = null;
+          _stagedUri = null;
+          if (wanted == null) return;
+
+          _stagingId = wanted.id;
+          final _Source? source;
+          try {
+            source = await _audioSource(wanted);
+          } finally {
+            _stagingId = null;
           }
+          // An unprocessed fallback goes through an ordinary load instead,
+          // which can adjust the chain and say why.
+          if (source == null ||
+              source.fellBack ||
+              _opening ||
+              load != _loadGeneration) {
+            return;
+          }
+          _stagedNext = wanted;
+          _stagedUri = source.uri;
+          await _player.add(Media(source.uri));
         })
-        .catchError((Object e) {
-          LocalLog.record(e);
+        .catchError((Object e, StackTrace s) {
+          LocalLog.record(e, s);
         });
     return _gaplessWork;
   }
 
   void _publishTrack(Track track) {
     _currentTrack = track;
+    final art = track.albumArtPath;
     mediaItem.add(
       MediaItem(
         id: track.filePath,
@@ -119,11 +289,16 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
         artist: track.artist,
         album: track.album,
         duration: Duration(milliseconds: track.durationMs),
-        artUri: track.albumArtPath == null
-            ? null
-            : Uri.file(track.albumArtPath!),
+        artUri: art == null || art.isEmpty ? null : Uri.file(art),
       ),
     );
+  }
+
+  /// The row with id [from] was merged into [track]. The audio that is loaded
+  /// is the same recording, so playback carries on untouched.
+  void replaceTrack(int from, Track track) {
+    if (_stagedNext?.id == from) _stagedNext = track;
+    if (_currentTrack?.id == from) _publishTrack(track);
   }
 
   AudioSession? _session;
@@ -236,8 +411,9 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
             await _player.setVolume(_volumeBeforeDuck * 0.3);
           case AudioInterruptionType.pause:
           case AudioInterruptionType.unknown:
-            _playingBeforeInterruption = _player.state.playing;
-            await _player.pause();
+            final wasPlaying = playing;
+            await _pauseNow();
+            _playingBeforeInterruption = wasPlaying;
         }
       } else {
         switch (event.type) {
@@ -251,14 +427,27 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
           // a momentary interruption silences playback permanently.
           case AudioInterruptionType.pause:
           case AudioInterruptionType.unknown:
-            if (_playingBeforeInterruption) await _resumePlayback();
+            final resume = _playingBeforeInterruption;
             _playingBeforeInterruption = false;
+            if (resume) await _resumePlayback();
         }
       }
     });
 
     // Headphones unplugged: pause.
-    session.becomingNoisyEventStream.listen((_) => _player.pause());
+    session.becomingNoisyEventStream.listen((_) => _pauseNow());
+  }
+
+  /// Pause without a fade, for when the sound has to stop this instant.
+  Future<void> _pauseNow() async {
+    _command++;
+    _fadeToken++;
+    _wantsToPlay = false;
+    _fadingOut = false;
+    _playingBeforeInterruption = false;
+    await _player.pause();
+    await _player.setVolume(_userVolume);
+    _broadcast();
   }
 
   void _wireStreams() {
@@ -271,8 +460,7 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     // acting on that stale value leaves the notification stuck on a Play
     // button. `_player.state` is current by the time the event is delivered.
     _player.stream.playing.listen((_) {
-      final playing = _player.state.playing;
-      _broadcast(playing: playing);
+      _broadcast();
       _restartIdleStopTimer(playing: playing);
     });
     _player.stream.buffering.listen((_) => _broadcast());
@@ -295,6 +483,7 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
       _gaplessAdvancing = true;
       try {
         _publishTrack(next);
+        unawaited(_watchForLoadFailure(next, _loadGeneration));
         await _player.remove(0);
         await onGaplessAdvanced?.call(next);
         if (_desiredRate != 1) await _player.setRate(_desiredRate);
@@ -326,8 +515,9 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     action: MediaAction.stop,
   );
 
-  void _broadcast({bool? playing}) {
-    final isPlaying = playing ?? _player.state.playing;
+  void _broadcast() {
+    final isPlaying = playing;
+    if (_stopped && !isPlaying) return;
     playbackState.add(
       playbackState.value.copyWith(
         controls: [
@@ -342,44 +532,185 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
           MediaAction.seekBackward,
         },
         androidCompactActionIndices: const [0, 1, 2],
-        processingState: _player.state.buffering
+        // "Loading" also stops Android counting the position forward while
+        // there is nothing to hear yet.
+        processingState: _opening
+            ? AudioProcessingState.loading
+            : _player.state.buffering
             ? AudioProcessingState.buffering
             : AudioProcessingState.ready,
         playing: isPlaying,
-        updatePosition: _player.state.position,
+        updatePosition: position,
         speed: _player.state.rate,
       ),
     );
   }
 
   /// Load [track] into the player and publish it to the media notification.
-  Future<void> loadTrack(Track track, {bool autoPlay = true}) async {
-    mediaItem.add(
-      MediaItem(
-        id: track.filePath,
-        title: track.title,
-        artist: track.artist,
-        album: track.album,
-        duration: Duration(milliseconds: track.durationMs),
-        artUri: track.albumArtPath != null && track.albumArtPath!.isNotEmpty
-            ? Uri.file(track.albumArtPath!)
-            : null,
-      ),
-    );
-    _currentTrack = track;
+  ///
+  /// Never throws, and returns whether this is still the load that counts:
+  /// false when another overtook it or it failed ([onLoadFailed] has the
+  /// details). Play and pause while it runs take effect once it is done.
+  Future<bool> loadTrack(
+    Track track, {
+    bool autoPlay = true,
+    Duration startAt = Duration.zero,
+  }) async {
+    final load = ++_loadGeneration;
+    _command++;
+    _fadeToken++;
+    _wantsToPlay = autoPlay;
     _opening = true;
-    await _player.pause();
-    await _gaplessWork;
-    _stagedNext = null;
+    _startAt = startAt;
+    _loadFailed = false;
+    _fadingOut = false;
+    _stopped = false;
+    _setPreparing(null);
+    _publishTrack(track);
+    _broadcast();
+    // Whatever is being rendered is no longer needed — unless it is the
+    // successor, for this very track.
+    if (_stagingId != track.id) unawaited(_cancelRenders());
+
     try {
+      await _player.pause();
+      await _gaplessWork;
+      if (load != _loadGeneration) return false;
+      _stagedNext = null;
+      _stagedUri = null;
+
+      // A copy can take minutes. Drop the previous file first, or it would
+      // still be what plays, under this track's name.
+      if (_renderWithMix(track, _audioSettings) != null) await _player.stop();
+      final source = await _audioSource(track, report: true);
+      if (source == null || load != _loadGeneration) return false;
+
+      final bypassEq =
+          source.fellBack && track.filePath.toLowerCase().endsWith('.wav');
+      if (bypassEq != _eqBypassed) {
+        _eqBypassed = bypassEq;
+        await _applyFilterChain();
+      }
       await _native?.setProperty('ad-lavc-o', 'request_sample_fmt=s32p');
-      await _player.open(Media(await _audioSource(track)), play: false);
+      if (load != _loadGeneration) return false;
+      await _player.open(Media(source.uri), play: false);
+      if (load != _loadGeneration) return false;
+      unawaited(_watchForLoadFailure(track, load));
+
+      await _seekToStart(load);
+      if (load != _loadGeneration) return false;
+      if (_desiredRate != 1.0) await _player.setRate(_desiredRate);
+      await applyCalculatedGain(track);
+    } catch (e, s) {
+      LocalLog.record(e, s);
+      if (load == _loadGeneration) {
+        _opening = false;
+        await _reportLoadFailure(track);
+      }
+      return false;
     } finally {
-      _opening = false;
+      if (load == _loadGeneration) _opening = false;
     }
-    if (_desiredRate != 1.0) await _player.setRate(_desiredRate);
-    await applyCalculatedGain(track);
-    if (autoPlay) await _resumePlayback();
+    if (load != _loadGeneration || _loadFailed) return false;
+
+    if (_wantsToPlay) {
+      await _resumePlayback();
+    } else {
+      _broadcast();
+    }
+    return load == _loadGeneration;
+  }
+
+  /// Applies [_startAt], which seeking can still change while the file loads.
+  ///
+  /// mpv refuses to seek before it knows the length, and that arrives some
+  /// time after `open` returns. A start at the very end (the app closed as the
+  /// track finished) would park mpv there, where play does nothing, so that
+  /// one starts over instead.
+  Future<void> _seekToStart(int load) async {
+    if (_startAt <= Duration.zero) return;
+    var duration = _player.state.duration;
+    if (duration <= Duration.zero) {
+      duration = await _player.stream.duration
+          .firstWhere((d) => d > Duration.zero)
+          .timeout(const Duration(seconds: 3), onTimeout: () => Duration.zero);
+    }
+    if (load != _loadGeneration || duration <= Duration.zero) return;
+    if (_startAt < duration - const Duration(seconds: 1)) {
+      await _player.seek(_startAt);
+    }
+  }
+
+  /// Notices when mpv gave up on the file it was handed.
+  ///
+  /// media_kit reports neither completion nor failure for a file that cannot
+  /// be opened: the player just stays "buffering", and the queue with it. Its
+  /// error stream is no help on its own, since it also carries errors that do
+  /// not stop playback. What is certain is mpv going back to idle — with
+  /// keep-open it never does that after a file that did play. Idle has to
+  /// persist, because it is also the state just before a file starts opening.
+  Future<void> _watchForLoadFailure(Track track, int load) async {
+    final native = _native;
+    if (native == null) return;
+    var idle = 0;
+    for (var i = 0; i < 40 && idle < 4; i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      if (load != _loadGeneration || _currentTrack?.id != track.id) return;
+      // mpv is meant to be idle while a processed copy is being made.
+      if (_opening) {
+        idle = 0;
+        continue;
+      }
+      try {
+        if (await native.getProperty('idle-active') == 'yes') {
+          idle++;
+        } else {
+          idle = 0;
+          // A length means the file really opened.
+          if ((await native.getProperty('duration')).isNotEmpty) return;
+        }
+      } catch (_) {
+        return;
+      }
+    }
+    if (idle < 4 || load != _loadGeneration) return;
+    if (_currentTrack?.id != track.id || _stopped) return;
+    await _reportLoadFailure(track);
+  }
+
+  Future<void> _reportLoadFailure(Track track) async {
+    if (_loadFailed) return;
+    final load = _loadGeneration;
+    final wanted = _wantsToPlay;
+    _loadFailed = true;
+    _wantsToPlay = false;
+    _command++;
+    LocalLog.record('Could not play ${track.filePath}');
+    try {
+      // Also clears the "buffering" mpv left behind.
+      await _player.stop();
+    } catch (e, s) {
+      LocalLog.record(e, s);
+    }
+    if (load != _loadGeneration) return;
+    _broadcast();
+    await onLoadFailed?.call(track, wanted);
+  }
+
+  /// Let go of the current track: the one that was playing was removed and
+  /// nothing is left to play.
+  Future<void> unload() async {
+    _loadGeneration++;
+    _opening = false;
+    _loadFailed = false;
+    _currentTrack = null;
+    _stagedNext = null;
+    _stagedUri = null;
+    _setPreparing(null);
+    unawaited(_cancelRenders());
+    await stop();
+    await _player.stop();
+    mediaItem.add(null);
   }
 
   Future<void> applyCalculatedGain(Track track) async {
@@ -411,18 +742,47 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
   /// next track and resume-after-interruption both land here.
   ///
   /// Playback starts silent and ramps up: mpv resumes mid-waveform, which
-  /// clicks on anything with low-frequency content.
+  /// clicks on anything with low-frequency content. Resuming out of a fade
+  /// picks the volume up where that fade left it.
   Future<void> _resumePlayback() async {
+    _wantsToPlay = true;
+    _stopped = false;
+    if (_opening) {
+      _broadcast();
+      return;
+    }
+    final failed = _currentTrack;
+    if (_loadFailed && failed != null) {
+      await loadTrack(failed);
+      return;
+    }
+
+    final command = ++_command;
+    final wasFadingOut = _fadingOut;
+    _fadingOut = false;
+    if (wasFadingOut) _broadcast();
     await activateSession();
+    if (command != _command) return;
     // mpv runs with keep-open: a file left at its very end stays parked
     // there, and unpausing it plays nothing. Start the track over instead.
     if (await _parkedAtEnd()) await _player.seek(Duration.zero);
+    if (command != _command) return;
+
+    final from = wasFadingOut && _player.state.playing
+        ? _player.state.volume
+        : 0.0;
     if (_fadeOnPause) {
-      await _player.setVolume(0);
+      _fadeToken++;
+      await _player.setVolume(from);
       await _player.play();
-      await _ramp(from: 0, to: _userVolume);
+      if (command != _command) return;
+      await _ramp(from: from, to: _userVolume);
     } else {
       await _player.play();
+      if (wasFadingOut && command == _command) {
+        _fadeToken++;
+        await _player.setVolume(_userVolume);
+      }
     }
   }
 
@@ -443,26 +803,48 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
   @override
   Future<void> play() async {
     noteUserActivity();
+    _playingBeforeInterruption = false;
     await _resumePlayback();
   }
 
   @override
   Future<void> pause() async {
     noteUserActivity();
-    if (!_fadeOnPause) {
-      await _player.pause();
+    // Pausing during a call must not end in music when the call does.
+    _playingBeforeInterruption = false;
+    _wantsToPlay = false;
+    final command = ++_command;
+    if (_opening) {
+      _broadcast();
       return;
     }
-    await _ramp(from: _player.state.volume, to: 0);
+    if (_fadeOnPause && _player.state.playing) {
+      _fadingOut = true;
+      _broadcast();
+      await _ramp(from: _player.state.volume, to: 0);
+      // Anything pressed during the fade decides instead.
+      if (command != _command) return;
+    } else {
+      _fadeToken++;
+    }
     await _player.pause();
+    if (command != _command) return;
+    _fadingOut = false;
     // Back to the real level while silent, so anything reading the volume
     // (or a resume that skips the ramp) sees the level the user chose.
     await _player.setVolume(_userVolume);
+    _broadcast();
+    _restartIdleStopTimer(playing: false);
   }
 
   @override
   Future<void> seek(Duration position) async {
     noteUserActivity();
+    if (_opening) {
+      // Nothing to seek in yet; start there instead.
+      _startAt = position;
+      return;
+    }
     await _player.seek(position);
     // Position broadcasts are event-driven, so push the new anchor point.
     _broadcast();
@@ -474,7 +856,14 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     _idleStopTimer = null;
     _inactivityTimer?.cancel();
     _inactivityTimer = null;
+    _command++;
+    _fadeToken++;
+    _wantsToPlay = false;
+    _fadingOut = false;
+    _playingBeforeInterruption = false;
+    _stopped = true;
     await _player.pause();
+    await _player.setVolume(_userVolume);
     playbackState.add(
       playbackState.value.copyWith(
         processingState: AudioProcessingState.idle,
@@ -616,7 +1005,7 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     final filters = <String>[];
     // Preserve decoder channel layouts: EQ must precede mpv format conversion.
 
-    if (settings != null && settings.eqEnabled) {
+    if (settings != null && settings.eqEnabled && !_eqBypassed) {
       for (var i = 0; i < kEqBandFrequencies.length; i++) {
         final gain = i < settings.eqGainsDb.length
             ? settings.eqGainsDb[i]
@@ -661,26 +1050,44 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
 
   /// Apply EQ, skip-silence, fades and ReplayGain from [settings].
   Future<void> applyAudioSettings(AppSettings settings) async {
-    final rerender =
-        _currentTrack != null &&
-        (_audioSettings?.eqEnabled != settings.eqEnabled ||
-            _audioSettings?.crossfeed != settings.crossfeed ||
-            (settings.crossfeed && _audioSettings?.mono != settings.mono));
+    final previous = _audioSettings;
+    bool needsOtherSource(Track? track) =>
+        track != null &&
+        _renderWithMix(track, previous) != _renderWithMix(track, settings);
+
+    final track = _currentTrack;
+    // Only when this file needs a different copy. Everything else, EQ on an
+    // MP3 included, is a change to the filter chain of the running file.
+    final reload = !_loadFailed && needsOtherSource(track);
+    final restage = !reload && needsOtherSource(_stagedNext);
+    final load = _loadGeneration;
+    final resumeAt = position;
+    final resume = playing;
+
     _audioSettings = settings;
     _fadeOnPause = settings.fadeOnPause;
     final native = _native;
     if (native == null) return;
 
+    if (reload) {
+      // Hold off end-of-file handling first: the new chain may not be able to
+      // run on the old source, which ends the file on the spot.
+      _wantsToPlay = resume;
+      _startAt = resumeAt;
+      _opening = true;
+      await _player.pause();
+    }
     await _applyFilterChain();
-    if (rerender) {
-      final position = _player.state.position;
-      final wasPlaying = _player.state.playing;
-      final next = _stagedNext;
-      await loadTrack(_currentTrack!, autoPlay: false);
-      if (position > Duration.zero && position < _player.state.duration) {
-        await _player.seek(position);
+    final current = _currentTrack;
+    if (reload) {
+      // Read back rather than reused: a press or a seek may have come in
+      // since. A newer load has already picked up the new settings.
+      if (load == _loadGeneration && current != null) {
+        await loadTrack(current, autoPlay: _wantsToPlay, startAt: _startAt);
       }
-      if (wasPlaying) await _resumePlayback();
+    } else if (restage) {
+      final next = _stagedNext;
+      await prepareNext(null);
       await prepareNext(next);
     }
     if (_currentTrack != null) await applyCalculatedGain(_currentTrack!);
@@ -699,9 +1106,14 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     }
   }
 
-  Duration get position => _player.state.position;
+  /// The position in the current track. While that is still loading, where it
+  /// is going to start.
+  Duration get position => _opening ? _startAt : _player.state.position;
 
-  bool get playing => _player.state.playing;
+  /// Whether playback is on, as far as anyone else is concerned. See
+  /// [_wantsToPlay] for loading and [_fadingOut] for pausing.
+  bool get playing =>
+      _opening ? _wantsToPlay : _player.state.playing && !_fadingOut;
 
   Future<void> dispose() async {
     _fadeToken++;
@@ -709,9 +1121,16 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     _stagedNext = null;
     onCompleted = null;
     onGaplessAdvanced = null;
+    onLoadFailed = null;
+    onNotice = null;
+    _loadGeneration++;
+    _command++;
     _idleStopTimer?.cancel();
     _inactivityTimer?.cancel();
+    await _cancelRenders();
     await _gaplessWork;
+    await _preparing.close();
+    await MpvOrphan.forget();
     await _player.dispose();
   }
 }

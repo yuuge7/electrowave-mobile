@@ -6,6 +6,9 @@ import java.io.File
 class ElectrowaveApplication:Application() {
     override fun onCreate() {
         super.onCreate()
+        // Holds an address inside the previous process (see mpv_orphan.dart). Runs
+        // before any Flutter engine, so whatever is in it after this is from ours.
+        File(filesDir,"mpv-handle").delete()
         val previous=Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler {thread,error ->
             try {

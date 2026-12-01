@@ -30,3 +30,7 @@ String formatPlaybackRate(double rate) {
       ? text.replaceFirst(RegExp(r'\.?0+$'), '')
       : text;
 }
+
+/// A 0 to 1 fraction as "42%". Rounded down, so it never says 100% early.
+String formatPercent(double fraction) =>
+    '${(fraction.clamp(0.0, 1.0) * 100).floor()}%';

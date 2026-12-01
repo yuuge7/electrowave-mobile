@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/legacy.dart';
 
 import '../../../core/database/database.dart';
 import '../../../core/database/database_provider.dart';
+import '../../../core/services/local_log.dart';
 import '../services/library_scanner.dart';
 import '../services/library_preferences.dart';
 import 'package:path/path.dart' as p;
@@ -96,6 +97,24 @@ final libraryPreferencesProvider = FutureProvider<void>((ref) async {
   ref.listen(librarySortProvider, (_, _) => persist());
   ref.listen(libraryDescendingProvider, (_, _) => persist());
   ref.listen(libraryFoldersProvider, (_, _) => persist());
+});
+
+/// Corrects rows older versions imported wrongly, in the background and once
+/// per row — see [LibraryScanner.repairLegacyTracks]. Nothing waits for it.
+final libraryRepairProvider = FutureProvider<void>((ref) async {
+  try {
+    final pending = await ref.read(databaseProvider).tracksNeedingRepair();
+    if (pending.isEmpty) return;
+    // Every file would fail one by one; try again on a launch that has it.
+    if (!await ref.read(permissionServiceProvider).hasAudioAccess()) return;
+    final scanner = ref.read(libraryScannerProvider);
+    for (var start = 0; start < pending.length; start += 25) {
+      if (!ref.mounted) return;
+      await scanner.repairLegacyTracks(pending.skip(start).take(25).toList());
+    }
+  } catch (e, s) {
+    LocalLog.record(e, s);
+  }
 });
 
 /// Remembers the last scanned folder so Settings can offer "re-scan".
@@ -255,7 +274,9 @@ class ScanController extends Notifier<ScanState> {
         final old = fingerprints[file];
         if (old != null &&
             old.fileSize == stat.size &&
-            old.fileModifiedMs == stat.modified.millisecondsSinceEpoch) {
+            // Negative: imported by an older version, not checked since.
+            old.fileModifiedMs.abs() == stat.modified.millisecondsSinceEpoch) {
+          if (old.fileModifiedMs < 0) await _scanner.repairLegacyTracks([old]);
           skipped++;
         } else if (!await _scanner.importFile(file)) {
           failed++;

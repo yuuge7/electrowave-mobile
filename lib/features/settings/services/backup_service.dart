@@ -12,7 +12,7 @@ import '../../player/services/playback_persistence.dart';
 import 'settings_persistence.dart';
 
 const kStagedImportFileName = 'staged_import.ewbackup';
-const kBackupSchemaVersion = 6;
+const kBackupSchemaVersion = 7;
 const _supportFiles = ['settings.json', 'playback_state.json', 'library.json'];
 
 class _LimitedBytes extends ByteConversionSinkBase {
@@ -123,89 +123,158 @@ class BackupService {
   BackupService(this.db, {this.documents, this.supportDirectory});
   final Directory? documents, supportDirectory;
   final AppDatabase db;
-  static void validateDatabase(String path) {
-    final raw = sqlite3.open(path, mode: OpenMode.readOnly);
+
+  /// Gets the app's own database ready to open, and throws when it really is
+  /// unusable. Not for imported files — those are never modified, see
+  /// [validateDatabase].
+  ///
+  /// Two things look like damage but are not, and must not send anyone to the
+  /// recovery screen:
+  ///
+  /// * A journal left by a process that died while writing. SQLite rolls it
+  ///   back by itself, but only over a connection that is allowed to write; a
+  ///   read-only one fails outright (SQLITE_READONLY_ROLLBACK).
+  /// * Plays, sessions or playlist slots pointing at a track that no longer
+  ///   exists, which versions before schema 7 could leave behind.
+  static void prepareLiveDatabase(String path) {
+    final raw = sqlite3.open(path, mode: OpenMode.readWrite);
     try {
-      final version =
-          raw.select('PRAGMA user_version').first.values.first as int;
-      if (version < 1 || version > kBackupSchemaVersion) {
-        throw const FormatException('Unsupported database version');
-      }
-      if (raw.select('PRAGMA quick_check').any((r) => r.values.first != 'ok')) {
-        throw const FormatException('Database is damaged');
-      }
-      final required = {
-        'tracks': [
-          'id',
-          'file_path',
-          'title',
-          'artist',
-          'album',
-          'duration_ms',
-          'genre',
-          'album_art_path',
-          'date_added',
-          'last_played',
-          'is_deleted',
-          'total_play_count',
-        ],
-        'playback_history': ['id', 'track_id', 'played_at'],
-        'playlists': ['id', 'name', 'created_at'],
-        'playlist_tracks': ['playlist_id', 'track_id', 'position'],
-      };
-      if (version >= 2) {
-        required['tracks']!.addAll([
-          'is_favorite',
-          'track_number',
-          'disc_number',
-          'year',
-        ]);
-      }
-      if (version >= 3) {
-        required['listening_sessions'] = [
-          'id',
-          'track_id',
-          'started_at',
-          'listened_ms',
-        ];
-      }
-      if (version >= 4) {
-        required['smart_playlists'] = [
-          'id',
-          'name',
-          'rules_json',
-          'created_at',
-        ];
-      }
-      if (version >= 5) {
-        required['playlists']!.add('pinned_at');
-        required['smart_playlists']!.add('pinned_at');
-      }
-      if (version >= 6) {
-        required['tracks']!.addAll([
-          'album_artist',
-          'file_size',
-          'file_modified_ms',
-          'rating',
-          'replay_gain_db',
-          'skip_count',
-          'start_count',
-        ]);
-      }
-      for (final table in required.entries) {
-        final columns = raw
-            .select('PRAGMA table_info(${table.key})')
-            .map((r) => r['name'])
-            .toSet();
-        if (!columns.containsAll(table.value)) {
-          throw const FormatException('This is not an Electrowave database');
-        }
-      }
-      if (raw.select('PRAGMA foreign_key_check').isNotEmpty) {
+      raw.execute('PRAGMA busy_timeout = 5000');
+      if (_neverFilled(raw)) return;
+      _checkStructure(raw);
+      if (_hasBrokenReferences(raw)) _removeOrphans(raw);
+      if (_hasBrokenReferences(raw)) {
         throw const FormatException('Broken library references');
       }
     } finally {
       raw.close();
+    }
+  }
+
+  /// The very first launch was interrupted before the schema was complete.
+  /// There is nothing to protect, and opening the database finishes the job.
+  static bool _neverFilled(Database raw) {
+    if (raw.select('PRAGMA user_version').first.values.first != 0) return false;
+    final hasTracks = raw
+        .select(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tracks'",
+        )
+        .isNotEmpty;
+    return !hasTracks || raw.select('SELECT 1 FROM tracks LIMIT 1').isEmpty;
+  }
+
+  static bool _hasBrokenReferences(Database raw) =>
+      raw.select('PRAGMA foreign_key_check').isNotEmpty;
+
+  /// Only deletes rows whose track or playlist is already gone; nothing can
+  /// show them any more.
+  static void _removeOrphans(Database raw) {
+    final tables = raw
+        .select("SELECT name FROM sqlite_master WHERE type='table'")
+        .map((row) => row['name'])
+        .toSet();
+    raw.execute('BEGIN IMMEDIATE');
+    try {
+      for (final (table, column, parent) in const [
+        ('playback_history', 'track_id', 'tracks'),
+        ('listening_sessions', 'track_id', 'tracks'),
+        ('playlist_tracks', 'track_id', 'tracks'),
+        ('playlist_tracks', 'playlist_id', 'playlists'),
+      ]) {
+        if (!tables.contains(table)) continue;
+        raw.execute(
+          'DELETE FROM $table WHERE $column NOT IN (SELECT id FROM $parent)',
+        );
+      }
+      raw.execute('COMMIT');
+    } catch (_) {
+      raw.execute('ROLLBACK');
+      rethrow;
+    }
+  }
+
+  /// Read-only check for backups and imports.
+  static void validateDatabase(String path) {
+    final raw = sqlite3.open(path, mode: OpenMode.readOnly);
+    try {
+      _checkStructure(raw);
+      if (_hasBrokenReferences(raw)) {
+        throw const FormatException('Broken library references');
+      }
+    } finally {
+      raw.close();
+    }
+  }
+
+  static void _checkStructure(Database raw) {
+    final version = raw.select('PRAGMA user_version').first.values.first as int;
+    if (version < 1 || version > kBackupSchemaVersion) {
+      throw const FormatException('Unsupported database version');
+    }
+    if (raw.select('PRAGMA quick_check').any((r) => r.values.first != 'ok')) {
+      throw const FormatException('Database is damaged');
+    }
+    final required = {
+      'tracks': [
+        'id',
+        'file_path',
+        'title',
+        'artist',
+        'album',
+        'duration_ms',
+        'genre',
+        'album_art_path',
+        'date_added',
+        'last_played',
+        'is_deleted',
+        'total_play_count',
+      ],
+      'playback_history': ['id', 'track_id', 'played_at'],
+      'playlists': ['id', 'name', 'created_at'],
+      'playlist_tracks': ['playlist_id', 'track_id', 'position'],
+    };
+    if (version >= 2) {
+      required['tracks']!.addAll([
+        'is_favorite',
+        'track_number',
+        'disc_number',
+        'year',
+      ]);
+    }
+    if (version >= 3) {
+      required['listening_sessions'] = [
+        'id',
+        'track_id',
+        'started_at',
+        'listened_ms',
+      ];
+    }
+    if (version >= 4) {
+      required['smart_playlists'] = ['id', 'name', 'rules_json', 'created_at'];
+    }
+    if (version >= 5) {
+      required['playlists']!.add('pinned_at');
+      required['smart_playlists']!.add('pinned_at');
+    }
+    if (version >= 6) {
+      required['tracks']!.addAll([
+        'album_artist',
+        'file_size',
+        'file_modified_ms',
+        'rating',
+        'replay_gain_db',
+        'skip_count',
+        'start_count',
+      ]);
+    }
+    for (final table in required.entries) {
+      final columns = raw
+          .select('PRAGMA table_info(${table.key})')
+          .map((r) => r['name'])
+          .toSet();
+      if (!columns.containsAll(table.value)) {
+        throw const FormatException('This is not an Electrowave database');
+      }
     }
   }
 

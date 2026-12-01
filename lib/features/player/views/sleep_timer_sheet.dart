@@ -6,6 +6,16 @@ import '../../../shared/widgets/app_sheet.dart';
 import '../../../shared/widgets/track_context_menu.dart' show promptForText;
 import '../providers/sleep_timer_provider.dart';
 
+const _maxSleepMinutes = 24 * 60;
+
+/// Null for anything that is not a usable number of minutes.
+int? parseSleepMinutes(String input) {
+  final minutes = int.tryParse(input.trim());
+  return minutes != null && minutes >= 1 && minutes <= _maxSleepMinutes
+      ? minutes
+      : null;
+}
+
 Future<void> showSleepTimerSheet(BuildContext context) {
   return showAppSheet<void>(
     context,
@@ -66,11 +76,14 @@ class _SleepTimerSheet extends ConsumerWidget {
               title: 'Sleep timer (minutes)',
               hint: 'e.g. 20',
               keyboardType: TextInputType.number,
+              validate: (value) => parseSleepMinutes(value) == null
+                  ? 'Enter 1 to $_maxSleepMinutes minutes'
+                  : null,
             );
-            final minutes = int.tryParse(input ?? '');
-            if (minutes != null && minutes > 0) {
-              notifier.startDuration(Duration(minutes: minutes));
-            }
+            final minutes = parseSleepMinutes(input ?? '');
+            // Cancelled: back to the choices in this sheet.
+            if (minutes == null) return;
+            notifier.startDuration(Duration(minutes: minutes));
             navigator.pop();
           },
         ),
