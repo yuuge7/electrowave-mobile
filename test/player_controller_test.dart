@@ -333,6 +333,71 @@ void main() {
     });
   });
 
+  test('a private session still remembers where to resume', () async {
+    final all = await tracks(1);
+    await controller().playFromList(all[0], all, 'Library');
+    await controller().setPrivateSession(true);
+    await handler.listen(const Duration(milliseconds: 1300));
+
+    final file = File('${dir.path}/playback_state.json');
+    Future<int> saved() async =>
+        (jsonDecode(await file.readAsString()) as Map)['positionMs'] as int;
+    // The first save may be throttled; give the next one its turn.
+    for (var i = 0; i < 60 && await saved() == 0; i++) {
+      await handler.listen(const Duration(milliseconds: 100));
+      handler.position = const Duration(seconds: 2);
+      handler.player.stream.positions.add(handler.position);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+
+    expect(await saved(), greaterThan(0));
+    expect(await db.select(db.listeningSessions).get(), isEmpty);
+  });
+
+  group('missing files', () {
+    test('play works once the file is back', () async {
+      final all = await tracks(1);
+      await controller().playFromList(all[0], all, 'Library');
+      await controller().flushState();
+      container.dispose();
+      final away = await File(all[0].filePath).rename('${dir.path}/away');
+
+      launch();
+      await controller().restore();
+      expect(handler.loaded, isEmpty);
+      await away.rename(all[0].filePath);
+      await controller().togglePlayPause();
+
+      expect(handler.loaded, ['0']);
+      expect(handler.playing, isTrue);
+    });
+
+    test('at the end of a repeating list are skipped too', () async {
+      final all = await tracks(3);
+      await controller().playFromList(all[1], all, 'Library');
+      controller().cycleRepeat();
+      await File(all[2].filePath).delete();
+
+      await controller().next();
+
+      expect(queue().current!.title, '0');
+    });
+
+    test('never go round for good when nothing is left', () async {
+      final all = await tracks(3);
+      await controller().playFromList(all[1], all, 'Library');
+      controller().cycleRepeat();
+      for (final track in all) {
+        await File(track.filePath).delete();
+      }
+      handler.loaded.clear();
+
+      await controller().next().timeout(const Duration(seconds: 5));
+
+      expect(handler.loaded, isEmpty);
+    });
+  });
+
   test('a failed statistics write does not stop the next track', () async {
     final all = await tracks(3);
     await controller().playFromList(all[0], all, 'Library');
@@ -452,6 +517,8 @@ class _Handler extends Fake implements ElectrowaveAudioHandler {
   Duration? startedAt;
   bool unloaded = false;
   bool stopped = false;
+  @override
+  bool get hasTrack => loaded.isNotEmpty && !unloaded;
   Completer<void>? _held;
 
   /// Makes the next load wait until the returned completer is done.

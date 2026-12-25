@@ -12,6 +12,9 @@ import '../../player/services/playback_persistence.dart';
 import 'settings_persistence.dart';
 
 const kStagedImportFileName = 'staged_import.ewbackup';
+
+/// What versions before the bundle format staged: a bare database.
+const kLegacyStagedFileName = 'staged_import.db';
 const kBackupSchemaVersion = 7;
 const _supportFiles = ['settings.json', 'playback_state.json', 'library.json'];
 
@@ -381,9 +384,18 @@ class BackupService {
     final docs = documents ?? await getApplicationDocumentsDirectory();
     final support = supportDirectory ?? await getApplicationSupportDirectory();
     final journal = Directory(p.join(docs.path, 'restore-journal'));
+    final manifest = File(p.join(journal.path, 'manifest.json'));
+    // The manifest is what makes a journal count, so it has to go first. A
+    // kill half-way through deleting the directory could otherwise leave it
+    // behind without the originals, and the next launch would "roll back" by
+    // deleting the live library.
+    Future<void> discardJournal() async {
+      if (await manifest.exists()) await manifest.delete();
+      await journal.delete(recursive: true);
+    }
+
     Future<void> rollback() async {
       if (!await journal.exists()) return;
-      final manifest = File(p.join(journal.path, 'manifest.json'));
       if (!await manifest.exists()) {
         await journal.delete(recursive: true);
         return;
@@ -396,12 +408,12 @@ class BackupService {
         if (await target.exists()) await target.delete();
         if (await original.exists()) await original.copy(target.path);
       }
-      await journal.delete(recursive: true);
+      await discardJournal();
     }
 
     await rollback();
     final staged = File(p.join(docs.path, kStagedImportFileName));
-    final legacy = File(p.join(docs.path, 'staged_import.db'));
+    final legacy = File(p.join(docs.path, kLegacyStagedFileName));
     final source = await staged.exists() ? staged : legacy;
     if (!await source.exists()) return false;
     try {
@@ -454,9 +466,11 @@ class BackupService {
         final f = File(paths[i]);
         if (await f.exists()) await f.copy(p.join(journal.path, '$i'));
       }
-      await File(
-        p.join(journal.path, 'manifest.json'),
-      ).writeAsString(jsonEncode(paths), flush: true);
+      // Renamed into place: a manifest cut short could not be read, and would
+      // fail every launch from then on.
+      final draft = File('${manifest.path}.tmp');
+      await draft.writeAsString(jsonEncode(paths), flush: true);
+      await draft.rename(manifest.path);
       for (final entry in targets.entries) {
         final f = File(entry.key);
         if (await f.exists()) await f.delete();
@@ -483,7 +497,7 @@ class BackupService {
         raw.close();
       }
       await source.delete();
-      await journal.delete(recursive: true);
+      await discardJournal();
       await replacement.delete();
       return true;
     } catch (e, s) {

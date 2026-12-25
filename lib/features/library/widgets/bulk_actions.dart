@@ -8,14 +8,15 @@ import '../../player/providers/player_providers.dart';
 import '../providers/library_providers.dart';
 import '../services/tag_writer.dart';
 
-Future<void> addManyToPlaylist(
+/// Returns false when nothing was added because the user backed out.
+Future<bool> addManyToPlaylist(
   BuildContext context,
   WidgetRef ref,
   List<Track> tracks,
 ) async {
   final db = ref.read(databaseProvider);
   final lists = await db.watchPlaylists().first;
-  if (!context.mounted) return;
+  if (!context.mounted) return false;
   final choice = await showDialog<int>(
     context: context,
     builder: (c) => SimpleDialog(
@@ -33,7 +34,7 @@ Future<void> addManyToPlaylist(
       ],
     ),
   );
-  if (choice == null || !context.mounted) return;
+  if (choice == null || !context.mounted) return false;
   var id = choice;
   if (choice == -1) {
     final name = await promptForText(
@@ -41,13 +42,15 @@ Future<void> addManyToPlaylist(
       title: 'New playlist',
       hint: 'Playlist name',
     );
-    if (name == null || name.trim().isEmpty) return;
+    if (name == null || name.trim().isEmpty) return false;
     id = await db.createPlaylist(name.trim());
   }
   await db.addTracksToPlaylist(id, tracks.map((t) => t.id).toList());
+  return true;
 }
 
-Future<void> editManyTags(
+/// Returns false when the editor was cancelled.
+Future<bool> editManyTags(
   BuildContext context,
   WidgetRef ref,
   List<Track> tracks,
@@ -63,6 +66,7 @@ Future<void> editManyTags(
       context,
     ).showSnackBar(SnackBar(content: Text(message)));
   }
+  return message != null;
 }
 
 class _BulkTagEditor extends StatefulWidget {
@@ -230,9 +234,10 @@ class BulkActions extends ConsumerWidget {
                     .read(playerControllerProvider.notifier)
                     .addManyToQueue(selected);
               case 'playlist':
-                await addManyToPlaylist(context, ref, selected);
+                // Backing out keeps the selection: picking it again is work.
+                if (!await addManyToPlaylist(context, ref, selected)) return;
               case 'tags':
-                await editManyTags(context, ref, selected);
+                if (!await editManyTags(context, ref, selected)) return;
               case 'remove':
                 for (final t in selected) {
                   await db.softDeleteTrack(t.id);

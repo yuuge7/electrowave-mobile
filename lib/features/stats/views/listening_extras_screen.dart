@@ -10,7 +10,10 @@ final listeningExtrasProvider = FutureProvider.autoDispose<Map<String, Object>>(
   final db = ref.watch(databaseProvider);
   final tracks = await db.watchLibrary().first;
   final sessions = await db.select(db.listeningSessions).get();
-  final byId = {for (final t in tracks) t.id: t};
+  // Removed tracks too: their listening time still counts, so it needs a genre.
+  final genreOf = {
+    for (final t in await db.select(db.tracks).get()) t.id: t.genre,
+  };
   final hours = List<int>.filled(24, 0);
   final genres = <String, int>{};
   // Split sessions at each hour boundary instead of attributing a long mix to its start.
@@ -32,7 +35,7 @@ final listeningExtrasProvider = FutureProvider.autoDispose<Map<String, Object>>(
       remaining -= part;
       start = boundary;
     }
-    final genre = byId[session.trackId]?.genre ?? 'Unknown genre';
+    final genre = genreOf[session.trackId] ?? 'Unknown genre';
     genres.update(
       genre,
       (v) => v + session.listenedMs,

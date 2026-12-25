@@ -369,16 +369,18 @@ class SettingsScreen extends ConsumerWidget {
               try {
                 final uri = await AutomaticBackups.chooseFolder();
                 if (uri == null) return;
-                await ref
-                    .read(settingsControllerProvider.notifier)
-                    .setBackupFolder(uri);
-                await AutomaticBackups.configure(uri);
                 await ref.read(playerControllerProvider.notifier).flushState();
+                // The first backup proves the folder works, so it goes before
+                // the setting: "could not enable" must not leave it enabled.
                 await AutomaticBackups.run(
                   ref.read(backupServiceProvider),
                   uri,
                   force: true,
                 );
+                await ref
+                    .read(settingsControllerProvider.notifier)
+                    .setBackupFolder(uri);
+                await AutomaticBackups.configure(uri);
                 if (context.mounted) {
                   _toast(context, 'Automatic backups enabled');
                 }

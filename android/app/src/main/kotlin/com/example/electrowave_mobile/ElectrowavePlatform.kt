@@ -29,7 +29,12 @@ class ElectrowavePlatform(private val activity: MainActivity, private val channe
         channel.setMethodCallHandler { call,result ->
             try { when(call.method) {
                 "version" -> result.success(activity.packageManager.getPackageInfo(activity.packageName,0).versionName)
-                "takeAction" -> { result.success(activity.intent?.getStringExtra("electrowave_action"));activity.intent?.removeExtra("electrowave_action") }
+                "takeAction" -> {
+                    // Reopening from Recents delivers the old shortcut intent again; acting on it would replace the queue.
+                    val replayed=((activity.intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)!=0
+                    result.success(if(replayed) null else activity.intent?.getStringExtra("electrowave_action"))
+                    activity.intent?.removeExtra("electrowave_action")
+                }
                 "shortcuts" -> { shortcuts();result.success(null) }
                 "output" -> {
                     val audio=activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager

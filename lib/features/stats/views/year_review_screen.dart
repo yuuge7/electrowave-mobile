@@ -234,7 +234,7 @@ class _YearReviewScreenState extends ConsumerState<YearReviewScreen> {
                       CircleAvatar(
                         child: Text(
                           stat.artist.isNotEmpty
-                              ? stat.artist[0].toUpperCase()
+                              ? stat.artist.characters.first.toUpperCase()
                               : '?',
                         ),
                       ),
@@ -637,11 +637,17 @@ class _ShareCard extends StatelessWidget {
                 surfaceContainerHighest: Color(0xFF1C3238),
               ),
             ),
-            child: ListeningHeatmap(
-              year: year,
-              byDay: shape.byDay,
-              cellSize: 4,
-              gap: 1.5,
+            // Scaled down where the card is narrower than the year: nobody can
+            // scroll a shared picture to December.
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: ListeningHeatmap(
+                year: year,
+                byDay: shape.byDay,
+                cellSize: 4,
+                gap: 1.5,
+              ),
             ),
           ),
         ],

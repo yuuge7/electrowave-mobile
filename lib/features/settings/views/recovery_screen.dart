@@ -61,6 +61,28 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
     }
   }
 
+  /// Tries again without a staged import, which may be what is failing. The
+  /// file is set aside rather than deleted.
+  Future<void> retryCurrent() async {
+    setState(() => busy = true);
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      for (final name in [kStagedImportFileName, kLegacyStagedFileName]) {
+        final staged = File('${docs.path}/$name');
+        if (await staged.exists()) {
+          await staged.rename(
+            '${staged.path}.rejected-${DateTime.now().millisecondsSinceEpoch}',
+          );
+        }
+      }
+      await widget.retry();
+    } catch (e) {
+      if (mounted) setState(() => message = '$e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('Recover your library')),
@@ -93,18 +115,7 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
           child: const Text('Choose backup file'),
         ),
         TextButton(
-          onPressed: busy
-              ? null
-              : () async {
-                  final docs = await getApplicationDocumentsDirectory();
-                  final staged = File('${docs.path}/$kStagedImportFileName');
-                  if (await staged.exists()) {
-                    await staged.rename(
-                      '${staged.path}.rejected-${DateTime.now().millisecondsSinceEpoch}',
-                    );
-                  }
-                  await widget.retry();
-                },
+          onPressed: busy ? null : retryCurrent,
           child: const Text('Retry current library'),
         ),
       ],

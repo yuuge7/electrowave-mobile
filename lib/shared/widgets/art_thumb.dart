@@ -255,5 +255,6 @@ String _firstLetter(String word) {
     final ch = String.fromCharCode(rune);
     if (RegExp(r'[A-Za-z0-9À-ɏ]').hasMatch(ch)) return ch;
   }
-  return word[0];
+  // The whole character: half of an emoji is not valid text.
+  return word.characters.first;
 }

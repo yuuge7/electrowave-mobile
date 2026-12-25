@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:drift/drift.dart';
 
 import '../../../core/database/database.dart';
@@ -88,14 +90,20 @@ Expression<bool>? _condition(Tracks t, SmartRule rule) {
         _ => t.genre,
       };
       return switch (rule.operator) {
-        SmartOperator.contains => column.like('%$raw%'),
-        // Case-insensitive so "House" and "house" are one genre.
-        _ => column.lower().equals(raw.toLowerCase()),
+        SmartOperator.contains => containsText(column, raw),
+        // Case-insensitive so "House" and "house" are one genre. SQLite lowers
+        // both sides: it only knows ASCII, so "Ärzte" lowered by Dart would
+        // not even match itself.
+        _ => column.lower().equalsExp(Variable.withString(raw).lower()),
       };
 
     case SmartFieldKind.number:
       final value = num.tryParse(raw);
-      if (value == null) return null;
+      // "Infinity" and "1e999" parse, but have no integer to compare with.
+      if (value == null ||
+          !(value * Duration.millisecondsPerMinute).isFinite) {
+        return null;
+      }
       final (Expression<int> column, int scaled) = switch (rule.field) {
         SmartField.year => (t.year, value.toInt()),
         SmartField.durationMinutes => (
@@ -121,7 +129,11 @@ Expression<bool>? _condition(Tracks t, SmartRule rule) {
       if (rule.operator == SmartOperator.never) return column.isNull();
       final days = int.tryParse(raw);
       if (days == null || days < 0) return null;
-      final since = DateTime.now().subtract(Duration(days: days));
+      // A thousand years covers everything and stays inside what DateTime can
+      // hold; a longer run of digits would throw.
+      final since = DateTime.now().subtract(
+        Duration(days: min(days, 365000)),
+      );
       return switch (rule.operator) {
         SmartOperator.within => column.isBiggerOrEqualValue(since),
         // "Not in the last N days" covers never-played tracks too: they have

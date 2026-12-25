@@ -183,7 +183,7 @@ class SmartRule {
     return SmartRule(
       field: field,
       operator: operator,
-      value: json['value'] as String? ?? '',
+      value: json['value']?.toString() ?? '',
     );
   }
 

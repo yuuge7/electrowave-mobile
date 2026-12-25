@@ -38,7 +38,7 @@ class ListeningHeatmap extends StatelessWidget {
     // Columns start on Monday, so the first one is padded out to wherever
     // 1 January fell.
     final leadingBlanks = start.weekday - DateTime.monday;
-    final dayCount = end.difference(start).inDays;
+    final dayCount = _daysBetween(start, end);
     final columns = ((leadingBlanks + dayCount) / 7).ceil();
 
     // Shading is relative to the busiest day of the year: an hour a day looks
@@ -141,6 +141,7 @@ class ListeningHeatmap extends StatelessWidget {
       label: '${DateFormat.yMMMd().format(day)}, '
           '${minutes == 0 ? 'nothing listened' : '$minutes minutes'}',
       excludeSemantics: true,
+      onTap: onDayTap == null ? null : () => onDayTap!(day),
       child: Tooltip(
         message:
             '${DateFormat.yMMMd().format(day)}\n'
@@ -157,6 +158,14 @@ class ListeningHeatmap extends StatelessWidget {
     );
   }
 }
+
+/// Calendar days from [from] to [to]. Counted in UTC, because between two
+/// local dates a clock change can leave the last day an hour short.
+int _daysBetween(DateTime from, DateTime to) => DateTime.utc(
+  to.year,
+  to.month,
+  to.day,
+).difference(DateTime.utc(from.year, from.month, from.day)).inDays;
 
 class _MonthLabels extends StatelessWidget {
   const _MonthLabels({
@@ -182,7 +191,7 @@ class _MonthLabels extends StatelessWidget {
     final labels = <int, String>{};
     for (var month = 1; month <= 12; month++) {
       final first = DateTime(year, month);
-      final dayIndex = first.difference(DateTime(year)).inDays;
+      final dayIndex = _daysBetween(DateTime(year), first);
       labels[(dayIndex + leadingBlanks) ~/ 7] = DateFormat.MMM().format(first);
     }
 

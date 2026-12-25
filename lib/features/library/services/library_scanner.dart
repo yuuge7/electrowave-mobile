@@ -321,10 +321,12 @@ class LibraryScanner {
     final dir = Directory(folderPath);
     if (!await dir.exists()) return result;
     try {
-      await for (final entity in dir.list(
-        recursive: true,
-        followLinks: false,
-      )) {
+      // Without handleError the first unreadable subfolder ends the listing,
+      // and every folder after it silently goes missing from the library.
+      final entries = dir
+          .list(recursive: true, followLinks: false)
+          .handleError((_) {}, test: (e) => e is FileSystemException);
+      await for (final entity in entries) {
         if (cancelled?.call() ?? false) break;
         if (entity is File &&
             kAudioExtensions.contains(p.extension(entity.path).toLowerCase())) {
@@ -332,7 +334,7 @@ class LibraryScanner {
         }
       }
     } on FileSystemException {
-      // Some subdirectories may be unreadable; keep what we could list.
+      // The folder itself is unreadable; keep what we could list.
     }
     result.sort();
     return result;

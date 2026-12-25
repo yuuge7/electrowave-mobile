@@ -147,7 +147,8 @@ class _AlphabetGridState extends State<AlphabetGrid> {
       }
       final rail = widget.labels.length > 20;
       final width = c.maxWidth - (rail ? 32 : 0) - 24;
-      final columns = ((width + 12) / 232).ceil().clamp(1, 100);
+      // The same sum SliverGridDelegateWithMaxCrossAxisExtent does.
+      final columns = (width / 232).ceil().clamp(1, 100);
       final rowHeight = (width - (columns - 1) * 12) / columns / 0.78 + 12;
       void jump(int index) {
         if (_scroll.hasClients) {

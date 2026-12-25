@@ -72,17 +72,19 @@ class ListeningYearShape {
       }
     }
 
-    // Longest run of consecutive days with any listening on them.
+    // Longest run of consecutive days with any listening on them. Counted in
+    // UTC: two local midnights are 23 hours apart when the clocks go forward.
     final sorted = byDay.keys.toList()..sort();
     var longest = 0;
     var run = 0;
     DateTime? previous;
     for (final day in sorted) {
-      run = previous != null && day.difference(previous).inDays == 1
+      final date = DateTime.utc(day.year, day.month, day.day);
+      run = previous != null && date.difference(previous).inDays == 1
           ? run + 1
           : 1;
       if (run > longest) longest = run;
-      previous = day;
+      previous = date;
     }
 
     return ListeningYearShape(

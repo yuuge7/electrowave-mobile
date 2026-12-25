@@ -109,6 +109,28 @@ enum LibrarySort { title, artist, dateAdded, playCount }
 String albumKey(String album, String? albumArtist) =>
     albumArtist == null ? album : '$album\u001f$albumArtist';
 
+/// Whether [path] ends in the whole path components of [suffix]. A plain
+/// `endsWith` also takes "my song.mp3" for "song.mp3".
+bool pathEndsWith(String path, String suffix) {
+  final whole = p.split(path), tail = p.split(suffix);
+  if (tail.isEmpty || tail.length > whole.length) return false;
+  final offset = whole.length - tail.length;
+  for (var i = 0; i < tail.length; i++) {
+    if (whole[offset + i] != tail[i]) return false;
+  }
+  return true;
+}
+
+/// Case-insensitive "contains" that takes [needle] literally: in a bare LIKE
+/// pattern `%` and `_` are wildcards, so "100%" would also find "1000".
+Expression<bool> containsText(Expression<String> column, String needle) {
+  final escaped = needle.replaceAllMapped(
+    RegExp(r'[\\%_]'),
+    (m) => '\\${m[0]}',
+  );
+  return column.like('%$escaped%', escapeChar: r'\');
+}
+
 /// A track row that stopped existing: merged into [to], or deleted for good
 /// when [to] is null. Anything holding on to the old id has to follow it.
 class TrackIdChange {
@@ -572,7 +594,7 @@ class AppDatabase extends _$AppDatabase {
         final filename = p.basename(entry.filePath.value);
         final candidates = await (select(
           tracks,
-        )..where((t) => t.filePath.like('%$filename'))).get();
+        )..where((t) => containsText(t.filePath, filename))).get();
         for (final depth in [3, 2, 1]) {
           final parts = p.split(entry.filePath.value);
           final suffix = p.joinAll(
@@ -581,7 +603,7 @@ class AppDatabase extends _$AppDatabase {
           final matches = candidates
               .where(
                 (t) =>
-                    t.filePath.endsWith(suffix) &&
+                    pathEndsWith(t.filePath, suffix) &&
                     (t.durationMs == 0 ||
                         entry.durationMs.value == 0 ||
                         (t.durationMs - entry.durationMs.value).abs() < 2000),
@@ -609,29 +631,31 @@ class AppDatabase extends _$AppDatabase {
 
       final keeper = byPath ?? twins.first;
       // A second copy sitting next to a file the row can still play changes
-      // nothing; the scanned path only takes over once the old one is gone.
+      // nothing, not even for a removed track: every rescan meets that copy
+      // again and would keep bringing the song back. The scanned path only
+      // takes over once the old one is gone.
       final adopt = byPath != null || !await File(keeper.filePath).exists();
-      await (update(tracks)..where((t) => t.id.equals(keeper.id))).write(
-        adopt
-            ? TracksCompanion(
-                filePath: entry.filePath,
-                title: entry.title,
-                artist: entry.artist,
-                album: entry.album,
-                durationMs: entry.durationMs,
-                genre: entry.genre,
-                albumArtist: entry.albumArtist,
-                rating: entry.rating,
-                trackNumber: entry.trackNumber,
-                discNumber: entry.discNumber,
-                year: entry.year,
-                fileSize: entry.fileSize,
-                fileModifiedMs: entry.fileModifiedMs,
-                albumArtPath: entry.albumArtPath,
-                isDeleted: const Value(false),
-              )
-            : const TracksCompanion(isDeleted: Value(false)),
-      );
+      if (adopt) {
+        await (update(tracks)..where((t) => t.id.equals(keeper.id))).write(
+          TracksCompanion(
+            filePath: entry.filePath,
+            title: entry.title,
+            artist: entry.artist,
+            album: entry.album,
+            durationMs: entry.durationMs,
+            genre: entry.genre,
+            albumArtist: entry.albumArtist,
+            rating: entry.rating,
+            trackNumber: entry.trackNumber,
+            discNumber: entry.discNumber,
+            year: entry.year,
+            fileSize: entry.fileSize,
+            fileModifiedMs: entry.fileModifiedMs,
+            albumArtPath: entry.albumArtPath,
+            isDeleted: const Value(false),
+          ),
+        );
+      }
 
       for (final twin in byPath == null ? twins.skip(1) : twins) {
         await _foldTrack(twin, into: keeper.id);
@@ -885,6 +909,8 @@ class AppDatabase extends _$AppDatabase {
           totalPlayCount: Value(kept.totalPlayCount + from.totalPlayCount),
           lastPlayed: Value(lastPlayed),
           isFavorite: Value(kept.isFavorite || from.isFavorite),
+          // A visible song folded into a removed row has to stay visible.
+          isDeleted: Value(kept.isDeleted && from.isDeleted),
         ),
       );
     });
@@ -974,11 +1000,11 @@ class AppDatabase extends _$AppDatabase {
       ..orderBy([OrderingTerm.asc(tracks.album.collate(Collate.noCase))]);
 
     if (search.trim().isNotEmpty) {
-      final needle = '%${search.trim()}%';
+      final needle = search.trim();
       query.where(
-        tracks.album.like(needle) |
-            tracks.artist.like(needle) |
-            tracks.albumArtist.like(needle),
+        containsText(tracks.album, needle) |
+            containsText(tracks.artist, needle) |
+            containsText(tracks.albumArtist, needle),
       );
     }
 
@@ -1012,7 +1038,7 @@ class AppDatabase extends _$AppDatabase {
       ..orderBy([OrderingTerm.asc(tracks.artist.collate(Collate.noCase))]);
 
     if (search.trim().isNotEmpty) {
-      query.where(tracks.artist.like('%${search.trim()}%'));
+      query.where(containsText(tracks.artist, search.trim()));
     }
 
     return query
@@ -1069,15 +1095,16 @@ class AppDatabase extends _$AppDatabase {
     final art = tracks.albumArtPath.max();
 
     final query = selectOnly(tracks)
-      ..addColumns([tracks.album, count, totalMs, art])
+      ..addColumns([tracks.album, tracks.albumArtist, count, totalMs, art])
       ..where(tracks.isDeleted.equals(false) & tracks.artist.equals(artist))
-      ..groupBy([tracks.album])
+      ..groupBy([tracks.album, tracks.albumArtist])
       ..orderBy([OrderingTerm.asc(tracks.album.collate(Collate.noCase))]);
 
     return query
         .map(
           (row) => AlbumSummary(
             album: row.read(tracks.album) ?? '',
+            albumArtist: row.read(tracks.albumArtist),
             artist: artist,
             trackCount: row.read(count) ?? 0,
             totalMs: row.read(totalMs) ?? 0,
@@ -1541,12 +1568,21 @@ class AppDatabase extends _$AppDatabase {
   // -------------------------------------------------------------------------
 
   Stream<List<PlaylistWithCount>> watchPlaylists() {
-    final count = playlistTracks.trackId.count();
+    // Counts what the playlist shows: tracks removed from the library keep
+    // their slot, but are hidden until they are restored.
+    final count = tracks.id.count();
     final query =
         select(playlists).join([
             leftOuterJoin(
               playlistTracks,
               playlistTracks.playlistId.equalsExp(playlists.id),
+              useColumns: false,
+            ),
+            leftOuterJoin(
+              tracks,
+              tracks.id.equalsExp(playlistTracks.trackId) &
+                  tracks.isDeleted.equals(false),
+              useColumns: false,
             ),
           ])
           ..addColumns([count])
@@ -1602,31 +1638,19 @@ class AppDatabase extends _$AppDatabase {
     return query.map((row) => row.readTable(tracks)).watch();
   }
 
-  Future<void> addTrackToPlaylist(int playlistId, int trackId) async {
-    await transaction(() async {
-      final maxPos = playlistTracks.position.max();
-      final query = selectOnly(playlistTracks)
-        ..addColumns([maxPos])
-        ..where(playlistTracks.playlistId.equals(playlistId));
-      final current = await query.map((row) => row.read(maxPos)).getSingle();
-      await into(playlistTracks).insert(
-        PlaylistTracksCompanion(
-          playlistId: Value(playlistId),
-          trackId: Value(trackId),
-          position: Value((current ?? -1) + 1),
-        ),
-        mode: InsertMode.insertOrIgnore,
-      );
-    });
-  }
+  Future<void> addTrackToPlaylist(int playlistId, int trackId) =>
+      addTracksToPlaylist(playlistId, [trackId]);
 
   /// Append a whole selection in one pass, keeping [trackIds] in the order
   /// they were picked. Ids already on the playlist are skipped, and the
   /// returned count is how many rows were actually new.
   ///
-  /// The picker hands over fifty tracks at a time. Looping
-  /// [addTrackToPlaylist] would run a max-position query and a transaction per
-  /// track, so the position is walked forward once here instead.
+  /// Ids whose row is gone — merged or deleted while a picker was open — are
+  /// skipped too: OR IGNORE does not cover the foreign key, so one of them
+  /// would fail the whole selection.
+  ///
+  /// The picker hands over fifty tracks at a time, so the position is walked
+  /// forward once here instead of being looked up per track.
   Future<int> addTracksToPlaylist(int playlistId, List<int> trackIds) async {
     if (trackIds.isEmpty) return 0;
     return transaction(() async {
@@ -1634,6 +1658,7 @@ class AppDatabase extends _$AppDatabase {
         playlistTracks,
       )..where((pt) => pt.playlistId.equals(playlistId))).get();
       final present = {for (final row in existing) row.trackId};
+      final known = {for (final t in await tracksByIds(trackIds)) t.id};
       var position = -1;
       for (final row in existing) {
         if (row.position > position) position = row.position;
@@ -1641,7 +1666,7 @@ class AppDatabase extends _$AppDatabase {
 
       final rows = <PlaylistTracksCompanion>[];
       for (final trackId in trackIds) {
-        if (!present.add(trackId)) continue;
+        if (!known.contains(trackId) || !present.add(trackId)) continue;
         rows.add(
           PlaylistTracksCompanion(
             playlistId: Value(playlistId),
@@ -1660,11 +1685,13 @@ class AppDatabase extends _$AppDatabase {
   }
 
   /// Create a playlist and fill it in one step, for the "new playlist" picker.
-  Future<int> createPlaylistWithTracks(String name, List<int> trackIds) async {
-    final id = await createPlaylist(name);
-    await addTracksToPlaylist(id, trackIds);
-    return id;
-  }
+  /// All or nothing, so a failure leaves no empty playlist behind.
+  Future<int> createPlaylistWithTracks(String name, List<int> trackIds) =>
+      transaction(() async {
+        final id = await createPlaylist(name);
+        await addTracksToPlaylist(id, trackIds);
+        return id;
+      });
 
   Future<void> removeTrackFromPlaylist(int playlistId, int trackId) async {
     await (delete(playlistTracks)..where(

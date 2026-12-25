@@ -229,8 +229,13 @@ class ScanController extends Notifier<ScanState> {
       ],
     );
     final paths = result?.paths.whereType<String>().toList() ?? const [];
-    if (paths.isEmpty) return true;
-    await _runScan(paths);
+    if (paths.isEmpty || state.running) return true;
+    try {
+      await _runScan(paths);
+    } catch (e) {
+      // Left running, the scan would block every later one.
+      state = ScanState(message: 'Scan failed: $e');
+    }
     return true;
   }
 

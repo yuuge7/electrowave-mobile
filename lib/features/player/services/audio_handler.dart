@@ -115,6 +115,9 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
 
   Track? _currentTrack;
 
+  /// Whether a track was handed over at all, playable or not.
+  bool get hasTrack => _currentTrack != null;
+
   // ---------------------------------------------------------------------------
   // Processed copies (crossfeed, and EQ on WAV)
   // ---------------------------------------------------------------------------
@@ -303,8 +306,6 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
 
   AudioSession? _session;
   bool _playingBeforeInterruption = false;
-  double _volumeBeforeDuck = 100;
-  bool _ducked = false;
 
   // ---------------------------------------------------------------------------
   // Volume, and the short ramps around play/pause
@@ -314,6 +315,22 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
   /// `_player.state.volume` because that reads whatever a fade or a duck left
   /// behind mid-ramp, and everything here needs the level to return to.
   double _userVolume = 100;
+
+  /// Another app asked for quiet rather than silence (a navigation prompt).
+  bool _ducked = false;
+
+  /// What mpv should be playing at right now.
+  double get _level => _ducked ? _userVolume * 0.3 : _userVolume;
+
+  Future<void> _setDucked(bool ducked) async {
+    if (_ducked == ducked) return;
+    _ducked = ducked;
+    // On its way to a pause: that ends in silence either way.
+    if (_fadingOut) return;
+    // Cancels a ramp in flight, which would otherwise overwrite this.
+    _fadeToken++;
+    await _player.setVolume(_level);
+  }
 
   /// Bumped by every ramp; a ramp that finds its token stale abandons its
   /// remaining steps, so a pause landing on top of a fade-in doesn't fight it.
@@ -406,9 +423,7 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
       if (event.begin) {
         switch (event.type) {
           case AudioInterruptionType.duck:
-            _volumeBeforeDuck = _userVolume;
-            _ducked = true;
-            await _player.setVolume(_volumeBeforeDuck * 0.3);
+            await _setDucked(true);
           case AudioInterruptionType.pause:
           case AudioInterruptionType.unknown:
             final wasPlaying = playing;
@@ -418,10 +433,7 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
       } else {
         switch (event.type) {
           case AudioInterruptionType.duck:
-            if (_ducked) {
-              _ducked = false;
-              await _player.setVolume(_volumeBeforeDuck);
-            }
+            await _setDucked(false);
           // `unknown` covers transient focus loss (a navigation prompt, a
           // notification sound). Treated like `pause`: without a resume here
           // a momentary interruption silences playback permanently.
@@ -445,8 +457,10 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     _wantsToPlay = false;
     _fadingOut = false;
     _playingBeforeInterruption = false;
+    // Whatever ended playback may never report the end of a duck before it.
+    _ducked = false;
     await _player.pause();
-    await _player.setVolume(_userVolume);
+    await _player.setVolume(_level);
     _broadcast();
   }
 
@@ -776,12 +790,12 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
       await _player.setVolume(from);
       await _player.play();
       if (command != _command) return;
-      await _ramp(from: from, to: _userVolume);
+      await _ramp(from: from, to: _level);
     } else {
       await _player.play();
       if (wasFadingOut && command == _command) {
         _fadeToken++;
-        await _player.setVolume(_userVolume);
+        await _player.setVolume(_level);
       }
     }
   }
@@ -804,6 +818,8 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
   Future<void> play() async {
     noteUserActivity();
     _playingBeforeInterruption = false;
+    // Asking for music takes the audio focus back from whoever ducked it.
+    await _setDucked(false);
     await _resumePlayback();
   }
 
@@ -832,7 +848,7 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     _fadingOut = false;
     // Back to the real level while silent, so anything reading the volume
     // (or a resume that skips the ramp) sees the level the user chose.
-    await _player.setVolume(_userVolume);
+    await _player.setVolume(_level);
     _broadcast();
     _restartIdleStopTimer(playing: false);
   }
@@ -861,9 +877,10 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     _wantsToPlay = false;
     _fadingOut = false;
     _playingBeforeInterruption = false;
+    _ducked = false;
     _stopped = true;
     await _player.pause();
-    await _player.setVolume(_userVolume);
+    await _player.setVolume(_level);
     playbackState.add(
       playbackState.value.copyWith(
         processingState: AudioProcessingState.idle,
@@ -889,7 +906,7 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     _userVolume = volume;
     // Cancels a ramp in flight, which would otherwise overwrite this.
     _fadeToken++;
-    return _player.setVolume(volume);
+    return _player.setVolume(_level);
   }
 
   /// The level playback returns to, not necessarily what mpv is playing at

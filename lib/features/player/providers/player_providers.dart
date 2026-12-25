@@ -332,6 +332,10 @@ class PlayerController extends Notifier<PlayerQueueState> {
   /// storage has gone away.
   static const _maxFailedInARow = 10;
 
+  /// Missing files skipped in a row. Skipping costs nothing, so the only limit
+  /// is not to go round a repeating list more than once.
+  int _missingInARow = 0;
+
   // Measured listening time. Derived from how far the position actually
   // advanced rather than from wall-clock time, so pauses cost nothing and the
   // figure means "this much audio was heard" at any playback speed.
@@ -469,6 +473,10 @@ class PlayerController extends Notifier<PlayerQueueState> {
     if (state.current == null) return;
     if (_handler.playing) {
       await _handler.pause();
+    } else if (!_handler.hasTrack) {
+      // Its file was missing at launch, so nothing was loaded. It may be back
+      // by now (an SD card, say); if not, this says so.
+      await _loadAndPlay(state.current!);
     } else {
       await _handler.play();
     }
@@ -892,9 +900,12 @@ class PlayerController extends Notifier<PlayerQueueState> {
       if (!ref.mounted || generation != _loadGeneration) return;
       _notify('File missing: ${track.title} — skipped');
       // Avoid infinite loops when everything is missing.
+      final wrap =
+          state.repeat == RepeatMode.all &&
+          ++_missingInARow < state.context.length;
       final anyLeft =
           state.manualQueue.isNotEmpty ||
-          _nextContextIndex(state, wrap: false) != null;
+          _nextContextIndex(state, wrap: wrap) != null;
       if (anyLeft) {
         await next(play: play);
       } else {
@@ -903,6 +914,7 @@ class PlayerController extends Notifier<PlayerQueueState> {
       return;
     }
     if (!ref.mounted || generation != _loadGeneration) return;
+    _missingInARow = 0;
     _playsBooked = 0;
     _startBooked = false;
     _loading = true;
@@ -1005,14 +1017,36 @@ class PlayerController extends Notifier<PlayerQueueState> {
   // filter-chain rebuild would also do.
   void _onPosition(Duration position) {
     final track = state.current;
-    if (track == null || _loading || ref.read(privateSessionProvider)) return;
+    if (track == null || _loading) return;
+    if (position > Duration.zero && _handler.playing) _failedInARow = 0;
 
+    // A private session only leaves the statistics alone. The place to resume
+    // from and the widget still have to keep up.
     final duration = track.durationMs > 0
         ? Duration(milliseconds: track.durationMs)
         : _handler.player.state.duration;
-    if (duration <= Duration.zero) return;
-    if (position > Duration.zero && _handler.playing) _failedInARow = 0;
+    if (duration > Duration.zero && !ref.read(privateSessionProvider)) {
+      _measure(track, position, duration);
+    }
 
+    if (DateTime.now().difference(_lastWidget) >= const Duration(seconds: 10)) {
+      _lastWidget = DateTime.now();
+      unawaited(
+        _db
+            .trackById(track.id)
+            .then(
+              (live) => _widgets.update(
+                track: live ?? track,
+                playing: _handler.playing,
+                positionMs: position.inMilliseconds,
+              ),
+            ),
+      );
+    }
+    unawaited(_persistence.saveThrottled(_snapshot()));
+  }
+
+  void _measure(Track track, Duration position, Duration duration) {
     final added = _meter.add(
       position: position,
       at: DateTime.now(),
@@ -1037,22 +1071,6 @@ class PlayerController extends Notifier<PlayerQueueState> {
       _playsBooked++;
       unawaited(_record(() => _db.recordPlay(track.id)));
     }
-
-    if (DateTime.now().difference(_lastWidget) >= const Duration(seconds: 10)) {
-      _lastWidget = DateTime.now();
-      unawaited(
-        _db
-            .trackById(track.id)
-            .then(
-              (live) => _widgets.update(
-                track: live ?? track,
-                playing: _handler.playing,
-                positionMs: position.inMilliseconds,
-              ),
-            ),
-      );
-    }
-    unawaited(_persistence.saveThrottled(_snapshot()));
   }
 
   // ---------------------------------------------------------------------

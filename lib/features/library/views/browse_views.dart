@@ -209,9 +209,10 @@ class AlbumDetailScreen extends ConsumerWidget {
     final list = tracks.value;
     final artist = (list == null || list.isEmpty)
         ? null
-        : (list.map((t) => t.artist).toSet().length > 1
-              ? 'Various artists'
-              : list.first.artist);
+        : list.first.albumArtist ??
+              (list.map((t) => t.artist).toSet().length > 1
+                  ? 'Various artists'
+                  : list.first.artist);
 
     return TrackListScreen(
       title: album.split('\u001f').first,

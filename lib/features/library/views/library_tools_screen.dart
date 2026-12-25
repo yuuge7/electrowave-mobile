@@ -91,11 +91,15 @@ class _LibraryToolsScreenState extends ConsumerState<LibraryToolsScreen> {
           for (final path in candidates) {
             // Streaming fingerprint narrows candidates; byte comparison confirms.
             var hash = 2166136261;
-            await for (final chunk in File(path).openRead()) {
-              for (final b in chunk) {
-                hash = ((hash ^ b) * 16777619) & 0xffffffff;
+            try {
+              await for (final chunk in File(path).openRead()) {
+                for (final b in chunk) {
+                  hash = ((hash ^ b) * 16777619) & 0xffffffff;
+                }
+                if (cancelled) break;
               }
-              if (cancelled) break;
+            } on FileSystemException {
+              continue; // One unreadable file must not end the whole search.
             }
             hashes.putIfAbsent(hash, () => []).add(path);
           }

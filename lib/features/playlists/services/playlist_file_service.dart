@@ -15,10 +15,56 @@ class PlaylistFileService {
       .map((s) => s.trim())
       .where((s) => s.isNotEmpty && !s.startsWith('#') && !s.contains('://'))
       .toList();
+
+  /// Older `.m3u` files predate UTF-8 and are usually Latin-1.
+  static String decode(List<int> bytes) {
+    try {
+      return utf8.decode(bytes);
+    } on FormatException {
+      return latin1.decode(bytes);
+    }
+  }
+
+  /// [name] without the characters a file name cannot hold. Everything else
+  /// stays, or a name in another alphabet would come out as underscores.
+  static String fileNameFor(String name) {
+    final safe = name.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]'), '_').trim();
+    return safe.isEmpty ? 'playlist' : safe;
+  }
+
+  /// The one track among [sameName] (those sharing the entry's file name)
+  /// whose folders agree with [path] the furthest up, or null when several
+  /// agree equally: `Album A/01.mp3` is not `Album B/01.mp3`.
+  static Track? closest(String path, List<Track> sameName) {
+    List<String> parts(String path) =>
+        path.replaceAll('\\', '/').split('/').reversed.toList();
+    final wanted = parts(path);
+    Track? best;
+    var bestDepth = 0;
+    var tied = false;
+    for (final track in sameName) {
+      final have = parts(track.filePath);
+      var depth = 0;
+      while (depth < wanted.length &&
+          depth < have.length &&
+          wanted[depth] == have[depth]) {
+        depth++;
+      }
+      if (depth > bestDepth) {
+        best = track;
+        bestDepth = depth;
+        tied = false;
+      } else if (depth == bestDepth) {
+        tied = true;
+      }
+    }
+    return tied ? null : best;
+  }
+
   Future<String?> export(String name, List<Track> tracks) =>
       FilePicker.platform.saveFile(
         dialogTitle: 'Export playlist',
-        fileName: '${name.replaceAll(RegExp(r'[^\w -]'), '_')}.m3u8',
+        fileName: '${fileNameFor(name)}.m3u8',
         bytes: Uint8List.fromList(utf8.encode(encode(tracks))),
         type: FileType.any,
       );
@@ -27,9 +73,13 @@ class PlaylistFileService {
     final picked = result?.files.singleOrNull;
     if (picked == null) return null;
     final bytes = picked.bytes ?? await File(picked.path!).readAsBytes();
-    final text = utf8.decode(bytes, allowMalformed: true);
+    final text = decode(bytes);
     final library = await db.watchLibrary().first;
     final exact = {for (final t in library) p.normalize(t.filePath): t};
+    final byName = <String, List<Track>>{};
+    for (final t in library) {
+      byName.putIfAbsent(p.basename(t.filePath), () => []).add(t);
+    }
     final ids = <int>[];
     var missing = 0;
     for (final path in paths(text)) {
@@ -38,16 +88,7 @@ class PlaylistFileService {
       if (track == null && picked.path != null) {
         track = exact[p.normalize(p.join(p.dirname(picked.path!), normalized))];
       }
-      if (track == null) {
-        final matches = library
-            .where(
-              (t) =>
-                  t.filePath.replaceAll('\\', '/').endsWith(normalized) ||
-                  p.basename(t.filePath) == p.basename(normalized),
-            )
-            .toList();
-        if (matches.length == 1) track = matches.single;
-      }
+      track ??= closest(normalized, byName[p.basename(normalized)] ?? const []);
       if (track == null) {
         missing++;
       } else {

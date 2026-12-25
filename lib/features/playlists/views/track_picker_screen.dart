@@ -397,6 +397,10 @@ class _TrackPickerScreenState extends ConsumerState<TrackPickerScreen>
                                 visible,
                                 (track) => track.album,
                                 'Unknown album',
+                                // As in the library: two albums sharing a
+                                // title are told apart by their album artist.
+                                id: (track) =>
+                                    albumKey(track.album, track.albumArtist),
                               ),
                               selected: _selected,
                               existing: existing,
@@ -478,7 +482,10 @@ class _Group {
   final String name;
   final List<Track> tracks;
 
+  /// For an album group, whose tracks all share one album artist or none.
   String get artist {
+    final albumArtist = tracks.firstOrNull?.albumArtist;
+    if (albumArtist != null) return albumArtist;
     final names = {
       for (final track in tracks)
         if (track.artist.isNotEmpty) track.artist,
@@ -498,19 +505,27 @@ class _Group {
 
 /// Groups are built from the same filtered list the Tracks tab shows, so a
 /// search narrows an album to the tracks that matched rather than hiding it.
+///
+/// [id] tells groups apart where the name alone does not.
 List<_Group> _groupBy(
   List<Track> tracks,
-  String Function(Track) key,
-  String fallback,
-) {
-  final buckets = <String, List<Track>>{};
+  String Function(Track) name,
+  String fallback, {
+  String Function(Track)? id,
+}) {
+  final buckets = <String, _Group>{};
   for (final track in tracks) {
-    final name = key(track).trim();
-    buckets.putIfAbsent(name.isEmpty ? fallback : name, () => []).add(track);
+    final label = name(track).trim();
+    buckets
+        .putIfAbsent(
+          (id ?? name)(track).trim(),
+          () => _Group(name: label.isEmpty ? fallback : label, tracks: []),
+        )
+        .tracks
+        .add(track);
   }
-  final names = buckets.keys.toList()
-    ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-  return [for (final name in names) _Group(name: name, tracks: buckets[name]!)];
+  return buckets.values.toList()
+    ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
 }
 
 // ---------------------------------------------------------------------------

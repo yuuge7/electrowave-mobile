@@ -95,6 +95,8 @@ class _Destination extends StatelessWidget {
       button: true,
       label: destination.label,
       excludeSemantics: true,
+      // Excluding the InkWell's semantics drops its tap action too.
+      onTap: onTap,
       child: InkWell(
         onTap: onTap,
         child: Stack(

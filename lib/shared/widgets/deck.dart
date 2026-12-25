@@ -156,6 +156,8 @@ class TransportCounter extends StatefulWidget {
 class _TransportCounterState extends State<TransportCounter> {
   bool _showRemaining = false;
 
+  void _toggle() => setState(() => _showRemaining = !_showRemaining);
+
   @override
   Widget build(BuildContext context) {
     final tokens = context.deck;
@@ -171,9 +173,10 @@ class _TransportCounterState extends State<TransportCounter> {
       button: true,
       hint: _showRemaining ? 'Show total length' : 'Show time remaining',
       excludeSemantics: true,
+      onTap: _toggle,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: () => setState(() => _showRemaining = !_showRemaining),
+        onTap: _toggle,
         // The counter is sized in points, so a large accessibility text scale
         // pushes it past the margin. Scale the whole reading down rather than
         // wrap or clip it: it is one figure and has to stay one figure.

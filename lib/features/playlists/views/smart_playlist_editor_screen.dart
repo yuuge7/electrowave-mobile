@@ -33,6 +33,10 @@ class _SmartPlaylistEditorScreenState
     ],
   );
 
+  /// One per rule, in step with the rules. A card keyed by its position would
+  /// hand its text field on to whichever rule moves into that position.
+  List<Key> _ruleKeys = [UniqueKey()];
+
   /// Set once the existing playlist has been read, so the live row rebuilding
   /// doesn't overwrite edits in progress.
   bool _loaded = false;
@@ -88,6 +92,7 @@ class _SmartPlaylistEditorScreenState
         _loaded = true;
         _nameController.text = row.name;
         _definition = SmartPlaylistDefinition.decode(row.rulesJson);
+        _ruleKeys = [for (final _ in _definition.rules) UniqueKey()];
         _limitController.text = _definition.limit?.toString() ?? '';
         _previewKey = _definition.encode();
       }
@@ -130,7 +135,7 @@ class _SmartPlaylistEditorScreenState
           const SizedBox(height: 16),
           for (var index = 0; index < _definition.rules.length; index++)
             _RuleCard(
-              key: ValueKey(index),
+              key: _ruleKeys[index],
               rule: _definition.rules[index],
               onChanged: (rule) {
                 final rules = List.of(_definition.rules)..[index] = rule;
@@ -138,6 +143,7 @@ class _SmartPlaylistEditorScreenState
               },
               onRemoved: () {
                 final rules = List.of(_definition.rules)..removeAt(index);
+                _ruleKeys.removeAt(index);
                 _update(_definition.copyWith(rules: rules));
               },
             ),
@@ -146,17 +152,20 @@ class _SmartPlaylistEditorScreenState
             child: TextButton.icon(
               icon: const Icon(Icons.add),
               label: const Text('Add rule'),
-              onPressed: () => _update(
-                _definition.copyWith(
-                  rules: [
-                    ..._definition.rules,
-                    const SmartRule(
-                      field: SmartField.genre,
-                      operator: SmartOperator.contains,
-                    ),
-                  ],
-                ),
-              ),
+              onPressed: () {
+                _ruleKeys.add(UniqueKey());
+                _update(
+                  _definition.copyWith(
+                    rules: [
+                      ..._definition.rules,
+                      const SmartRule(
+                        field: SmartField.genre,
+                        operator: SmartOperator.contains,
+                      ),
+                    ],
+                  ),
+                );
+              },
             ),
           ),
           const Divider(height: 32),
