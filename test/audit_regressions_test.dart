@@ -7,6 +7,7 @@ import 'package:drift/native.dart';
 import 'package:electrowave_mobile/core/database/database.dart';
 import 'package:electrowave_mobile/core/database/database_provider.dart';
 import 'package:electrowave_mobile/core/theme/theme.dart';
+import 'package:electrowave_mobile/features/library/providers/library_providers.dart';
 import 'package:electrowave_mobile/features/library/services/library_scanner.dart';
 import 'package:electrowave_mobile/features/playlists/models/smart_playlist.dart';
 import 'package:electrowave_mobile/features/playlists/services/playlist_file_service.dart';
@@ -105,12 +106,40 @@ void main() {
     );
 
     test('an unreadable folder does not hide the ones after it', () async {
+      var unreadable = false;
       final found = await IOOverrides.runZoned(
-        () => LibraryScanner(db).collectAudioFiles('/music'),
+        () => LibraryScanner(
+          db,
+        ).collectAudioFiles('/music', onUnreadable: () => unreadable = true),
         createDirectory: (_) => _PartlyUnreadable(),
       );
 
       expect(found, ['/music/a.mp3', '/music/z.mp3']);
+      expect(unreadable, isFalse);
+    });
+
+    test('a folder that cannot be listed is reported, not empty', () async {
+      final container = ProviderContainer(
+        overrides: [databaseProvider.overrideWithValue(db)],
+      );
+      addTearDown(container.dispose);
+      final scan = container.read(scanControllerProvider.notifier);
+      String? message() => container.read(scanControllerProvider).message;
+
+      await IOOverrides.runZoned(
+        () => scan.scanFolder('/music'),
+        createDirectory: (_) => _Unreadable(),
+      );
+      expect(message(), 'Can’t read the folder “music”');
+
+      await scan.scanFolders([dir.path, at('gone')]);
+      expect(
+        message(),
+        'Scanned 0 files (0 unchanged). Can’t read the folder “gone”',
+      );
+
+      await scan.scanFolder(dir.path);
+      expect(message(), 'Scanned 0 files (0 unchanged)');
     });
   });
 
@@ -342,4 +371,16 @@ class _PartlyUnreadable extends Fake implements Directory {
       ..close();
     return entries.stream;
   }
+}
+
+/// What Android 10 scoped storage looks like: there, but not listable.
+class _Unreadable extends Fake implements Directory {
+  @override
+  Future<bool> exists() async => true;
+
+  @override
+  Stream<FileSystemEntity> list({
+    bool recursive = false,
+    bool followLinks = true,
+  }) => Stream.error(const FileSystemException('Permission denied', '/music/'));
 }

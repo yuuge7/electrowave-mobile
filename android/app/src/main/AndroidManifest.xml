@@ -9,13 +9,11 @@
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES"/>
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32"/>
-    <!-- Tag editing on Android 9 and older, where files are written directly.
-         Android 10+ asks per file through MediaStore instead
-         (MediaWriteAccess.kt). Deliberately no requestLegacyExternalStorage:
-         adding it to an installed app counts as widening its storage scope,
-         and Android revokes READ_MEDIA_AUDIO on that update. -->
+    <!-- Tag editing on Android 10 and older, where files are written directly.
+         Android 11+ asks per file through MediaStore instead
+         (MediaWriteAccess.kt). -->
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28"/>
+        android:maxSdkVersion="29"/>
     <!-- Background playback -->
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
@@ -26,8 +24,14 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
 
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <!-- requestLegacyExternalStorage: Android 10 alone refuses to list shared
+         folders by path, which is how the scanner finds music. The resource is
+         true only there: elsewhere the flag is not needed, and adding it to an
+         installed app counts as widening its storage scope, for which Android
+         revokes the media permissions on that update. -->
     <application
         android:allowBackup="false"
+        android:requestLegacyExternalStorage="@bool/legacy_external_storage"
         android:label="Electrowave"
         android:name=".ElectrowaveApplication"
         android:icon="@mipmap/ic_launcher">
@@ -51,6 +55,34 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+            <!-- Marks the app as a music player to launchers and settings -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.APP_MUSIC"/>
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.MUSIC_PLAYER"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
+        </activity>
+
+        <!-- Audio files opened from other apps. The system lists an app under
+             "Default apps" > Music only when it accepts these. -->
+        <activity
+            android:name=".OpenAudioActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:scheme="content"/>
+                <data android:scheme="file"/>
+                <data android:mimeType="audio/*"/>
+                <data android:mimeType="application/ogg"/>
+                <data android:mimeType="application/x-ogg"/>
             </intent-filter>
         </activity>
 

@@ -32,6 +32,8 @@ class MainActivity : AudioServiceActivity() {
     override fun onNewIntent(intent:Intent) {
         super.onNewIntent(intent);setIntent(intent)
         intent.getStringExtra("electrowave_action")?.let{platformChannel?.invokeMethod("action",it);intent.removeExtra("electrowave_action")}
+        // Dart fetches the file with takeOpened, as it does on a cold start.
+        if(intent.hasExtra(OpenedAudio.EXTRA)) platformChannel?.invokeMethod("opened",null)
     }
 
     private val mediaWrite by lazy { MediaWriteAccess(this) }

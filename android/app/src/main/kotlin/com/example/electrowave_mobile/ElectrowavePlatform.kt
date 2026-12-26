@@ -24,6 +24,8 @@ class ElectrowavePlatform(private val activity: MainActivity, private val channe
         val executor=Executors.newSingleThreadExecutor()
         /** Apart from [executor]: playback waits for renders, and must not queue behind a ReplayGain run. */
         val renderExecutor=Executors.newSingleThreadExecutor()
+        /** Asks other apps about their files, and must not wait for either of the above. */
+        val openExecutor=Executors.newSingleThreadExecutor()
     }
     init {
         channel.setMethodCallHandler { call,result ->
@@ -34,6 +36,20 @@ class ElectrowavePlatform(private val activity: MainActivity, private val channe
                     val replayed=((activity.intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)!=0
                     result.success(if(replayed) null else activity.intent?.getStringExtra("electrowave_action"))
                     activity.intent?.removeExtra("electrowave_action")
+                }
+                "hasOpened" -> {
+                    val replayed=((activity.intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)!=0
+                    if(replayed) activity.intent?.removeExtra(OpenedAudio.EXTRA)
+                    result.success(activity.intent?.hasExtra(OpenedAudio.EXTRA)==true)
+                }
+                "takeOpened" -> {
+                    val uri=activity.intent?.getStringExtra(OpenedAudio.EXTRA)?.let(Uri::parse)
+                    activity.intent?.removeExtra(OpenedAudio.EXTRA)
+                    if(uri==null) {result.success(null);return@setMethodCallHandler}
+                    openExecutor.execute {
+                        val path=OpenedAudio.path(activity,uri)
+                        activity.runOnUiThread{result.success(path)}
+                    }
                 }
                 "shortcuts" -> { shortcuts();result.success(null) }
                 "output" -> {

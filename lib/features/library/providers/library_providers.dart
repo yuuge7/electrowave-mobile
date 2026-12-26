@@ -191,7 +191,13 @@ class ScanController extends Notifier<ScanState> {
     ]..remove(folder);
   }
 
-  Future<void> rescanAll() => scanFolders(ref.read(libraryFoldersProvider));
+  /// Returns false when permission was denied (UI should show the explainer).
+  Future<bool> rescanAll() async {
+    final permission = await _permissions.requestAudioAccess();
+    if (permission != AudioPermissionResult.granted) return false;
+    await scanFolders(ref.read(libraryFoldersProvider));
+    return true;
+  }
 
   PermissionService get _permissions => ref.read(permissionServiceProvider);
   LibraryScanner get _scanner => ref.read(libraryScannerProvider);
@@ -247,20 +253,41 @@ class ScanController extends Notifier<ScanState> {
     state = const ScanState(running: true);
     try {
       final files = <String>{};
+      final unreadable = <String>{};
       for (final folder in folders) {
         if (_cancelled) break;
         state = state.copyWith(folder: folder);
         files.addAll(
-          await _scanner.collectAudioFiles(folder, cancelled: () => _cancelled),
+          await _scanner.collectAudioFiles(
+            folder,
+            cancelled: () => _cancelled,
+            onUnreadable: () => unreadable.add(folder),
+          ),
         );
       }
-      await _runScan(files.toList(), preCollected: true);
+      if (unreadable.isNotEmpty && unreadable.length == folders.length) {
+        state = ScanState(message: _unreadableMessage(unreadable));
+        return;
+      }
+      await _runScan(
+        files.toList(),
+        preCollected: true,
+        unreadable: unreadable,
+      );
     } catch (e) {
       state = ScanState(message: 'Scan failed: $e');
     }
   }
 
-  Future<void> _runScan(List<String> files, {bool preCollected = false}) async {
+  static String _unreadableMessage(Set<String> folders) => folders.length == 1
+      ? 'Can’t read the folder “${p.basename(folders.single)}”'
+      : 'Can’t read ${folders.length} folders';
+
+  Future<void> _runScan(
+    List<String> files, {
+    bool preCollected = false,
+    Set<String> unreadable = const {},
+  }) async {
     if (!preCollected && state.running) return;
     if (!preCollected) _cancelled = false;
     state = ScanState(running: true, total: files.length);
@@ -307,7 +334,8 @@ class ScanController extends Notifier<ScanState> {
       skipped: skipped,
       cancelled: _cancelled,
       message:
-          '${_cancelled ? 'Cancelled after' : 'Scanned'} $processed files ($skipped unchanged${failed > 0 ? ', $failed failed' : ''})',
+          '${_cancelled ? 'Cancelled after' : 'Scanned'} $processed files ($skipped unchanged${failed > 0 ? ', $failed failed' : ''})'
+          '${unreadable.isEmpty ? '' : '. ${_unreadableMessage(unreadable)}'}',
     );
   }
 }

@@ -312,20 +312,32 @@ class LibraryScanner {
     return dir;
   }
 
-  /// Recursively collect audio files under [folderPath].
+  /// Recursively collect audio files under [folderPath]. [onUnreadable] is
+  /// called when the folder itself is missing or cannot be listed, which an
+  /// empty result alone does not tell apart from a folder without music.
   Future<List<String>> collectAudioFiles(
     String folderPath, {
     bool Function()? cancelled,
+    void Function()? onUnreadable,
   }) async {
     final result = <String>[];
     final dir = Directory(folderPath);
-    if (!await dir.exists()) return result;
+    if (!await dir.exists()) {
+      onUnreadable?.call();
+      return result;
+    }
     try {
       // Without handleError the first unreadable subfolder ends the listing,
       // and every folder after it silently goes missing from the library.
-      final entries = dir
-          .list(recursive: true, followLinks: false)
-          .handleError((_) {}, test: (e) => e is FileSystemException);
+      final entries = dir.list(recursive: true, followLinks: false).handleError(
+        (Object e) {
+          final path = (e as FileSystemException).path;
+          if (path != null && p.equals(path, folderPath)) {
+            onUnreadable?.call();
+          }
+        },
+        test: (e) => e is FileSystemException,
+      );
       await for (final entity in entries) {
         if (cancelled?.call() ?? false) break;
         if (entity is File &&
@@ -335,6 +347,7 @@ class LibraryScanner {
       }
     } on FileSystemException {
       // The folder itself is unreadable; keep what we could list.
+      onUnreadable?.call();
     }
     result.sort();
     return result;
@@ -347,11 +360,16 @@ class LibraryScanner {
 
   /// Import one audio file: read tags + embedded art, upsert into the DB.
   /// Returns true on success, false for anything that is not audio.
-  Future<bool> importFile(String filePath) async {
+  Future<bool> importFile(String filePath) async =>
+      await importTrack(filePath) != null;
+
+  /// [importFile], answering with the id of the library row. That row can
+  /// belong to another path when the library already has a copy of the song.
+  Future<int?> importTrack(String filePath) async {
     try {
       final stat = await File(filePath).stat();
       final meta = await _parse(filePath);
-      if (!meta.readable) return false;
+      if (!meta.readable) return null;
 
       final fallbackTitle = p.basenameWithoutExtension(filePath);
       String? artPath;
@@ -363,7 +381,7 @@ class LibraryScanner {
         artPath = await _findFolderArt(p.dirname(filePath));
       }
 
-      await db.upsertScannedTrack(
+      return await db.upsertScannedTrack(
         TracksCompanion.insert(
           rating: meta.rating == null
               ? const Value.absent()
@@ -389,9 +407,8 @@ class LibraryScanner {
           year: Value(meta.year),
         ),
       );
-      return true;
     } catch (_) {
-      return false;
+      return null;
     }
   }
 

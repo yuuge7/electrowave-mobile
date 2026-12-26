@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 10 only: values-v30 turns it off again. -->
+    <bool name="legacy_external_storage">true</bool>
+</resources>

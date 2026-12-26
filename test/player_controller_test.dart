@@ -6,6 +6,7 @@ import 'package:drift/drift.dart' hide isNull, isNotNull;
 import 'package:drift/native.dart';
 import 'package:electrowave_mobile/core/database/database.dart';
 import 'package:electrowave_mobile/core/database/database_provider.dart';
+import 'package:electrowave_mobile/features/library/services/opened_file.dart';
 import 'package:electrowave_mobile/features/player/providers/player_providers.dart';
 import 'package:electrowave_mobile/features/player/providers/sleep_timer_provider.dart';
 import 'package:electrowave_mobile/features/player/services/audio_handler.dart';
@@ -278,6 +279,65 @@ void main() {
     expect(queue().context.map((t) => t.id), [all[1].id, all[2].id]);
     expect(queue().contextIndex, 0);
     expect(queue().manualQueue.single.id, all[1].id);
+  });
+
+  group('a file opened from another app', () {
+    final messages = <String>[];
+
+    Future<void> open(String? path) async {
+      var waiting = true;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel('electrowave/platform'),
+            (call) async {
+              if (call.method == 'hasOpened') return waiting;
+              if (call.method != 'takeOpened') return null;
+              waiting = false;
+              return path;
+            },
+          );
+      messages.clear();
+      final messageListener = container.listen(playerMessageProvider, (_, m) {
+        if (m != null) messages.add(m);
+      });
+      await container.read(openedFileProvider).handle();
+      // Nothing left to open: must not start it over.
+      await container.read(openedFileProvider).handle();
+      messageListener.close();
+    }
+
+    test('plays the library track it belongs to', () async {
+      final all = await tracks(2);
+
+      await open(all[1].filePath);
+
+      expect(handler.loaded, ['1']);
+      expect(await db.select(db.tracks).get(), hasLength(2));
+      expect(messages, isEmpty);
+    });
+
+    test('joins the library when it is new', () async {
+      final file = await File(
+        '${dir.path}/new.mp3',
+      ).writeAsBytes(ascii.encode('ID3'));
+
+      await open(file.path);
+
+      expect(handler.loaded, ['new']);
+      expect((await db.watchLibrary().first).single.filePath, file.path);
+    });
+
+    test('says so when it cannot be played', () async {
+      final text = await File('${dir.path}/a.mp3').writeAsString('text');
+
+      await open(text.path);
+      expect(messages, ['This audio format isn’t supported']);
+      await open('${dir.path}/gone.mp3');
+      expect(messages, ['Can’t open this file']);
+      await open(null);
+      expect(messages, ['Save this file to your phone first, then open it']);
+      expect(handler.loaded, isEmpty);
+    });
   });
 
   group('a file that cannot be played', () {

@@ -5,13 +5,13 @@ sealed class MediaWriteGrant {
   const MediaWriteGrant();
 }
 
-/// Android 9 and older: write the path directly once WRITE_EXTERNAL_STORAGE
-/// is granted.
+/// No scoped storage (Android 10 and older): write the path directly once
+/// WRITE_EXTERNAL_STORAGE is granted.
 class LegacyWriteGrant extends MediaWriteGrant {
   const LegacyWriteGrant();
 }
 
-/// Android 10+: the user allowed the write; it has to go through [uri].
+/// Scoped storage: the user allowed the write; it has to go through [uri].
 class UriWriteGrant extends MediaWriteGrant {
   const UriWriteGrant(this.uri);
   final String uri;

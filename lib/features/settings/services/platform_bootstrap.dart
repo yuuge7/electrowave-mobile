@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/database/database_provider.dart';
 import '../../../core/services/local_log.dart';
+import '../../library/services/opened_file.dart';
 import '../../player/providers/player_providers.dart';
 import '../../player/services/widget_service.dart';
 import '../providers/settings_providers.dart';
@@ -64,10 +65,12 @@ final platformBootstrapProvider = FutureProvider<void>((ref) async {
 
   channel.setMethodCallHandler((call) async {
     if (call.method == 'action') await action(call.arguments as String?);
+    if (call.method == 'opened') await ref.read(openedFileProvider).handle();
   });
   ref.onDispose(() => channel.setMethodCallHandler(null));
   await channel.invokeMethod('shortcuts');
   await action(await channel.invokeMethod<String>('takeAction'));
+  await ref.read(openedFileProvider).handle();
   String? previousOutput;
   final outputTimer = Timer.periodic(const Duration(seconds: 5), (_) async {
     try {

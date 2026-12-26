@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
@@ -29,8 +30,9 @@ import java.util.concurrent.Executors
  * 11+, the [RecoverableSecurityException] dialog on 10 — then write through
  * the ContentResolver: the grant is on the content URI, not the file path.
  *
- * Android 9 and older keep using direct file writes (WRITE_EXTERNAL_STORAGE,
- * requested from Dart).
+ * Android 9 and older, and Android 10 in legacy storage mode (see the
+ * manifest), use direct file writes (WRITE_EXTERNAL_STORAGE, requested from
+ * Dart).
  */
 class MediaWriteAccess(private val activity: Activity) : MethodChannel.MethodCallHandler {
 
@@ -66,12 +68,15 @@ class MediaWriteAccess(private val activity: Activity) : MethodChannel.MethodCal
     /**
      * Resolves [path] to its MediaStore item and makes sure we may write it.
      *
-     * Answers `{mode: "legacy"}` below Android 10 (Dart writes the path
+     * Answers `{mode: "legacy"}` without scoped storage (Dart writes the path
      * directly), `{mode: "uri", uri}` once write access is held, or
      * `{mode: "denied"}` when the user declines.
      */
     private fun request(path: String, result: MethodChannel.Result) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q &&
+                Environment.isExternalStorageLegacy())
+        ) {
             result.success(mapOf("mode" to "legacy"))
             return
         }

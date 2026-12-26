@@ -142,7 +142,10 @@ class SettingsScreen extends ConsumerWidget {
             enabled: !scan.running,
             onTap: () async {
               if (folders.isNotEmpty) {
-                await ref.read(scanControllerProvider.notifier).rescanAll();
+                final ok = await ref
+                    .read(scanControllerProvider.notifier)
+                    .rescanAll();
+                if (!ok && context.mounted) context.push('/permission');
               } else {
                 final ok = await ref
                     .read(scanControllerProvider.notifier)
