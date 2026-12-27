@@ -18,6 +18,10 @@ import 'mpv_orphan.dart';
 /// the processed copy the settings call for could not be made.
 typedef _Source = ({String uri, bool fellBack});
 
+/// What a processed copy of a track has done to it: crossfeed mixed in, long
+/// silences cut out, or neither for a plain conversion mpv can filter.
+typedef ProcessedCopy = ({bool mix, bool trim});
+
 double? _readEmbeddedGain((String, bool) input) {
   try {
     final raw = readAllMetadata(File(input.$1), getImage: false);
@@ -119,7 +123,7 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
   bool get hasTrack => _currentTrack != null;
 
   // ---------------------------------------------------------------------------
-  // Processed copies (crossfeed, and EQ on WAV)
+  // Processed copies (crossfeed, skip silence, and EQ on WAV)
   // ---------------------------------------------------------------------------
 
   static const _platform = MethodChannel('electrowave/platform');
@@ -147,13 +151,31 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     _preparing.add(_preparingNow = progress);
   }
 
-  /// Which processed copy [settings] call for: with crossfeed mixed in, a
-  /// plain conversion, or (null) none — the file plays as it is.
-  static bool? _renderWithMix(Track track, AppSettings? settings) {
-    if (!Platform.isAndroid || settings == null) return null;
-    if (settings.crossfeed && !settings.mono) return true;
-    final isWav = track.filePath.toLowerCase().endsWith('.wav');
-    return settings.eqEnabled && isWav ? false : null;
+  static bool _isWav(Track track) =>
+      track.filePath.toLowerCase().endsWith('.wav');
+
+  /// Which processed copy [settings] call for, or null when the file can play
+  /// as it is. These are the things the bundled libmpv has no filter for.
+  @visibleForTesting
+  static ProcessedCopy? copyNeeded(Track track, AppSettings settings) {
+    final mix = settings.crossfeed && !settings.mono;
+    final trim = settings.skipSilence;
+    if (mix || trim || (settings.eqEnabled && _isWav(track))) {
+      return (mix: mix, trim: trim);
+    }
+    return null;
+  }
+
+  static ProcessedCopy? _copyFor(Track track, AppSettings? settings) =>
+      Platform.isAndroid && settings != null
+      ? copyNeeded(track, settings)
+      : null;
+
+  /// Whether silences are cut out of what is playing, which makes it shorter
+  /// than the track itself.
+  bool get playsTrimmed {
+    final track = _currentTrack;
+    return track != null && (_copyFor(track, _audioSettings)?.trim ?? false);
   }
 
   Future<void> _cancelRenders() async {
@@ -167,15 +189,20 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
   /// The file to hand mpv for [track], rendering a processed copy if needed.
   /// Null when the render was cancelled because playback moved on.
   Future<_Source?> _audioSource(Track track, {bool report = false}) async {
-    final mix = _renderWithMix(track, _audioSettings);
-    if (mix == null) return (uri: track.filePath, fellBack: false);
-    final key = '$mix:${track.filePath}';
+    final copy = _copyFor(track, _audioSettings);
+    if (copy == null) return (uri: track.filePath, fellBack: false);
+    final key = '$copy:${track.filePath}';
     final load = _loadGeneration;
     _Source original() {
       if (report && load == _loadGeneration) {
+        final wanted = [
+          if (copy.mix) 'Crossfeed',
+          if (copy.trim) 'Skip silence',
+        ];
         onNotice?.call(
-          '${mix ? 'Crossfeed' : 'EQ'} isn’t available for ${track.title} — '
-          'playing the original',
+          '${wanted.isEmpty ? 'EQ' : wanted.join(' and ')} '
+          '${wanted.length > 1 ? 'aren’t' : 'isn’t'} available for '
+          '${track.title} — playing the original',
         );
       }
       return (uri: track.filePath, fellBack: true);
@@ -202,7 +229,8 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     try {
       final rendered = await _platform.invokeMethod<String>('crossfeedFile', {
         'path': track.filePath,
-        'mix': mix,
+        'mix': copy.mix,
+        'trim': copy.trim,
       });
       if (rendered != null) return (uri: rendered, fellBack: false);
     } on PlatformException catch (e, s) {
@@ -409,7 +437,10 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     _inactivityTimer = Timer(timeout, () {
       // Already stopped or paused: _idleStopTimer owns that case, and firing
       // here would only race it.
-      if (!_player.state.playing) return;
+      if (!_player.state.playing) {
+        _inactivityTimer = null;
+        return;
+      }
       unawaited(stop());
     });
   }
@@ -595,12 +626,12 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
 
       // A copy can take minutes. Drop the previous file first, or it would
       // still be what plays, under this track's name.
-      if (_renderWithMix(track, _audioSettings) != null) await _player.stop();
+      if (_copyFor(track, _audioSettings) != null) await _player.stop();
       final source = await _audioSource(track, report: true);
       if (source == null || load != _loadGeneration) return false;
 
       final bypassEq =
-          source.fellBack && track.filePath.toLowerCase().endsWith('.wav');
+          source.fellBack && _isWav(track);
       if (bypassEq != _eqBypassed) {
         _eqBypassed = bypassEq;
         await _applyFilterChain();
@@ -735,9 +766,7 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     if (_audioSettings?.replayGain != ReplayGainMode.off) {
       value = track.replayGainDb;
       // Derived lossless files have no source tags; retain their normalization.
-      if (_audioSettings?.crossfeed == true ||
-          (_audioSettings?.eqEnabled == true &&
-              track.filePath.toLowerCase().endsWith('.wav'))) {
+      if (_copyFor(track, _audioSettings) != null) {
         final input = (
           track.filePath,
           _audioSettings?.replayGain == ReplayGainMode.album,
@@ -771,6 +800,10 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
       return;
     }
 
+    // It ran out while paused, and an interruption ending is no user activity
+    // to start it again.
+    if (_inactivityTimer == null) _restartInactivityTimer();
+
     final command = ++_command;
     final wasFadingOut = _fadingOut;
     _fadingOut = false;
@@ -782,9 +815,9 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     if (await _parkedAtEnd()) await _player.seek(Duration.zero);
     if (command != _command) return;
 
-    final from = wasFadingOut && _player.state.playing
-        ? _player.state.volume
-        : 0.0;
+    // Already sounding, whether fading out or just told to play twice: carry
+    // on from there rather than dropping to silence first.
+    final from = _player.state.playing ? _player.state.volume : 0.0;
     if (_fadeOnPause) {
       _fadeToken++;
       await _player.setVolume(from);
@@ -1036,20 +1069,9 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
       }
     }
 
-    // Skip silence. libavfilter's silenceremove, reached through the same
-    // lavfi bridge as the EQ, so it has to stay ahead of the stretcher.
-    // stop_periods=-1 trims silence anywhere in the file rather than only the
-    // lead-in; the threshold is well below any music but above tape/vinyl
-    // noise floors. Audio the filter drops never reaches the output, so the
-    // track simply finishes early — position and duration stop agreeing, which
-    // is inherent to the feature rather than a bug to fix.
-    if (settings != null && settings.skipSilence) {
-      filters.add(
-        'silenceremove=start_periods=1:start_threshold=-50dB:start_duration=0'
-        ':stop_periods=-1:stop_threshold=-50dB:stop_duration=0.5'
-        ':detection=peak',
-      );
-    }
+    // No filter for skipping silence here: this libmpv is built without
+    // `silenceremove`, and one unknown filter makes mpv refuse the whole
+    // chain, EQ and speed included. See [copyNeeded].
 
     if (settings?.mono == true) {
       filters.add('format=channels=mono');
@@ -1070,7 +1092,7 @@ class ElectrowaveAudioHandler extends BaseAudioHandler with SeekHandler {
     final previous = _audioSettings;
     bool needsOtherSource(Track? track) =>
         track != null &&
-        _renderWithMix(track, previous) != _renderWithMix(track, settings);
+        _copyFor(track, previous) != _copyFor(track, settings);
 
     final track = _currentTrack;
     // Only when this file needs a different copy. Everything else, EQ on an

@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 
@@ -206,6 +207,7 @@ class ScanController extends Notifier<ScanState> {
 
   /// Returns false when permission was denied (UI should show the explainer).
   Future<bool> pickAndScanFolder() async {
+    if (_busy()) return true;
     final permission = await _permissions.requestAudioAccess();
     if (permission != AudioPermissionResult.granted) return false;
 
@@ -213,6 +215,12 @@ class ScanController extends Notifier<ScanState> {
       dialogTitle: 'Choose your music folder',
     );
     if (folder == null) return true; // user cancelled
+    if (folder == '/') {
+      // What the picker makes of a place that is not a folder on this phone,
+      // such as a cloud drive.
+      state = state.copyWith(message: 'Choose a folder stored on this phone');
+      return true;
+    }
     ref.read(lastScannedFolderProvider.notifier).state = folder;
     ref.read(libraryFoldersProvider.notifier).state = {
       ...ref.read(libraryFoldersProvider),
@@ -223,6 +231,7 @@ class ScanController extends Notifier<ScanState> {
   }
 
   Future<bool> pickAndScanFiles() async {
+    if (_busy()) return true;
     final permission = await _permissions.requestAudioAccess();
     if (permission != AudioPermissionResult.granted) return false;
 
@@ -234,15 +243,58 @@ class ScanController extends Notifier<ScanState> {
         for (final e in kAudioExtensions) e.replaceFirst('.', ''),
       ],
     );
-    final paths = result?.paths.whereType<String>().toList() ?? const [];
-    if (paths.isEmpty || state.running) return true;
+    if (result == null) return true; // user cancelled
     try {
-      await _runScan(paths);
+      final picked = await _originalPaths(result.files);
+      if (_busy()) return true;
+      if (picked.paths.isEmpty) {
+        state = const ScanState(
+          message: 'Only files stored on this phone can be added',
+        );
+        return true;
+      }
+      await _runScan(picked.paths, elsewhere: picked.elsewhere);
     } catch (e) {
       // Left running, the scan would block every later one.
       state = ScanState(message: 'Scan failed: $e');
     }
     return true;
+  }
+
+  /// Tells the user when a scan cannot start because another one is running.
+  bool _busy() {
+    if (state.running) {
+      state = state.copyWith(message: 'A scan is already running');
+    }
+    return state.running;
+  }
+
+  static const _platform = MethodChannel('electrowave/platform');
+
+  /// Where the picked files really are. On Android the picker hands out copies
+  /// it made in the cache, which the system deletes when space runs low, so a
+  /// library built on those would lose its songs. [elsewhere] counts files
+  /// that have no place on this phone, such as those on a cloud drive.
+  Future<({List<String> paths, int elsewhere})> _originalPaths(
+    List<PlatformFile> files,
+  ) async {
+    if (!Platform.isAndroid) {
+      return (paths: [for (final f in files) ?f.path], elsewhere: 0);
+    }
+    final found = await _platform.invokeListMethod<String?>('pathsOf', {
+      'uris': [for (final f in files) f.identifier ?? ''],
+    });
+    for (final file in files) {
+      final copy = file.path;
+      if (copy == null || !p.split(copy).contains('file_picker')) continue;
+      try {
+        await File(copy).parent.delete(recursive: true);
+      } on FileSystemException {
+        // Only a leftover in the cache.
+      }
+    }
+    final paths = [...?found?.nonNulls];
+    return (paths: paths, elsewhere: files.length - paths.length);
   }
 
   Future<void> scanFolder(String folder) => scanFolders([folder]);
@@ -287,6 +339,7 @@ class ScanController extends Notifier<ScanState> {
     List<String> files, {
     bool preCollected = false,
     Set<String> unreadable = const {},
+    int elsewhere = 0,
   }) async {
     if (!preCollected && state.running) return;
     if (!preCollected) _cancelled = false;
@@ -335,7 +388,8 @@ class ScanController extends Notifier<ScanState> {
       cancelled: _cancelled,
       message:
           '${_cancelled ? 'Cancelled after' : 'Scanned'} $processed files ($skipped unchanged${failed > 0 ? ', $failed failed' : ''})'
-          '${unreadable.isEmpty ? '' : '. ${_unreadableMessage(unreadable)}'}',
+          '${unreadable.isEmpty ? '' : '. ${_unreadableMessage(unreadable)}'}'
+          '${elsewhere == 0 ? '' : '. $elsewhere not stored on this phone'}',
     );
   }
 }

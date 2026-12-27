@@ -185,7 +185,10 @@ Future<void> _showAddToPlaylist(
                   leading: const Icon(Icons.queue_music),
                   title: Text(entry.playlist.name,
                       maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Text('${entry.trackCount} tracks'),
+                  subtitle: Text(
+                    '${entry.trackCount} '
+                    '${entry.trackCount == 1 ? 'track' : 'tracks'}',
+                  ),
                   onTap: () async {
                     final navigator = Navigator.of(sheetContext);
                     await ref

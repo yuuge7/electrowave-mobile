@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/services/local_log.dart';
 import '../../../shared/utils/app_exit.dart';
+import '../services/audio_handler.dart';
 import 'player_providers.dart';
 
 class SleepTimerState {
@@ -49,6 +50,10 @@ class SleepTimerNotifier extends Notifier<SleepTimerState?> {
   Timer? _ticker;
   StreamSubscription<Duration>? _positionSub;
   double _baseVolume = 100;
+
+  /// Kept from when the timer started: [_teardown] also runs on dispose, when
+  /// providers can no longer be read.
+  ElectrowaveAudioHandler? _handler;
   bool _fading = false;
   bool _fired = false;
 
@@ -63,7 +68,9 @@ class SleepTimerNotifier extends Notifier<SleepTimerState?> {
   void startDuration(Duration duration) {
     _teardown();
     _fired = false;
-    _baseVolume = ref.read(audioHandlerProvider).volume;
+    final handler = ref.read(audioHandlerProvider);
+    _handler = handler;
+    _baseVolume = handler.volume;
     state = SleepTimerState(
       endOfTrack: false,
       endAt: DateTime.now().add(duration),
@@ -75,10 +82,11 @@ class SleepTimerNotifier extends Notifier<SleepTimerState?> {
   void startEndOfTrack() {
     _teardown();
     _fired = false;
-    _baseVolume = ref.read(audioHandlerProvider).volume;
+    final handler = ref.read(audioHandlerProvider);
+    _handler = handler;
+    _baseVolume = handler.volume;
     state = const SleepTimerState(endOfTrack: true);
     // Fade over the last seconds of the track.
-    final handler = ref.read(audioHandlerProvider);
     _positionSub = handler.player.stream.position.listen((position) {
       final duration = handler.player.state.duration;
       if (duration <= Duration.zero) return;
@@ -175,7 +183,8 @@ class SleepTimerNotifier extends Notifier<SleepTimerState?> {
     _positionSub = null;
     if (_fading) {
       _fading = false;
-      unawaited(ref.read(audioHandlerProvider).setVolume(_baseVolume));
+      final handler = _handler;
+      if (handler != null) unawaited(handler.setVolume(_baseVolume));
     }
   }
 }

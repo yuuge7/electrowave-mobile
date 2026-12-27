@@ -544,13 +544,19 @@ class SettingsScreen extends ConsumerWidget {
               'Saved locally; share it by hand if you choose',
             ),
             onTap: () async {
-              final bytes = await LocalLog.export();
-              await FilePicker.platform.saveFile(
-                dialogTitle: 'Export local crash log',
-                fileName: 'electrowave-crash.log',
-                type: FileType.any,
-                bytes: Uint8List.fromList(bytes),
-              );
+              try {
+                final bytes = await LocalLog.export();
+                await FilePicker.platform.saveFile(
+                  dialogTitle: 'Export local crash log',
+                  fileName: 'electrowave-crash.log',
+                  type: FileType.any,
+                  bytes: Uint8List.fromList(bytes),
+                );
+              } catch (e) {
+                if (context.mounted) {
+                  _toast(context, 'Could not export the log: $e');
+                }
+              }
             },
           ),
           ListTile(
@@ -809,6 +815,7 @@ class _BatteryExemptionTileState extends ConsumerState<_BatteryExemptionTile> {
   }
 
   Future<void> _refresh() async {
+    if (!mounted) return;
     final exempt = await ref
         .read(permissionServiceProvider)
         .hasBatteryExemption();

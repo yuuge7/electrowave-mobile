@@ -104,7 +104,13 @@ ParsedTags parseTags(String filePath) {
             .firstOrNull
             ?.value;
         final number = int.tryParse(value ?? '');
-        if (number != null) rating = (number / 20).round().clamp(0, 5);
+        // Usually out of 100, as this app writes it, but some taggers store
+        // the stars themselves.
+        if (number != null) {
+          rating = number <= 5
+              ? number.clamp(0, 5)
+              : (number / 20).round().clamp(0, 5);
+        }
       }
       if (raw is RiffMetadata) {
         rating = int.tryParse(raw.unknowns['IRAT'] ?? '');
@@ -302,6 +308,7 @@ class LibraryScanner {
   final AppDatabase db;
 
   Directory? _artDir;
+  int _artWrites = 0;
 
   Future<Directory> _albumArtDir() async {
     if (_artDir != null) return _artDir!;
@@ -461,7 +468,9 @@ class LibraryScanner {
     final dir = await _albumArtDir();
     final file = File(p.join(dir.path, name));
     if (!await file.exists()) {
-      final temporary = File('${file.path}.tmp');
+      // A name of its own: a scan and the background repair can both be
+      // storing this cover.
+      final temporary = File('${file.path}.${_artWrites++}.tmp');
       await temporary.writeAsBytes(bytes, flush: true);
       await temporary.rename(file.path);
     }

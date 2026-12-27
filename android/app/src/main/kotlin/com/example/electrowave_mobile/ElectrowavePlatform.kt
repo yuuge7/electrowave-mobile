@@ -9,6 +9,8 @@ import android.media.*
 import android.net.Uri
 import android.os.*
 import android.provider.DocumentsContract
+import com.github.dart_lang.jni.JniPlugin
+import com.github.dart_lang.jni_flutter.JniFlutterPlugin
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.FlutterInjector
@@ -51,6 +53,13 @@ class ElectrowavePlatform(private val activity: MainActivity, private val channe
                         activity.runOnUiThread{result.success(path)}
                     }
                 }
+                "pathsOf" -> {
+                    val uris=call.argument<List<String>>("uris")!!.map(Uri::parse)
+                    openExecutor.execute {
+                        val paths=uris.map{OpenedAudio.path(activity,it)}
+                        activity.runOnUiThread{result.success(paths)}
+                    }
+                }
                 "shortcuts" -> { shortcuts();result.success(null) }
                 "output" -> {
                     val audio=activity.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -61,7 +70,13 @@ class ElectrowavePlatform(private val activity: MainActivity, private val channe
                 }
                 "pickBackupFolder" -> {
                     check(folderResult==null) {"Folder picker already open"};folderResult=result
-                    activity.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),8201)
+                    try {
+                        activity.startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),8201)
+                    } catch(e:Exception) {
+                        // No picker on this device. Left set, every later try would say one is already open.
+                        folderResult=null
+                        throw e
+                    }
                 }
                 "configureBackups" -> {
                     val uri=call.argument<String>("uri")
@@ -78,10 +93,10 @@ class ElectrowavePlatform(private val activity: MainActivity, private val channe
                     executor.execute { try { BackupFiles.write(activity,uri,bytes);activity.runOnUiThread{result.success(null)} } catch(e:Exception){activity.runOnUiThread{result.error("backup",e.message,null)}} }
                 }
                 "crossfeedFile" -> {val path=call.argument<String>("path")!!
-                    val mix=call.argument<Boolean>("mix") ?: true;val request=AudioAnalysis.renderRequest.get()
+                    val mix=call.argument<Boolean>("mix") ?: true;val trim=call.argument<Boolean>("trim") ?: false;val request=AudioAnalysis.renderRequest.get()
                     renderExecutor.execute {
                         try {
-                            val rendered=AudioAnalysis.crossfeed(path,File(activity.cacheDir,"crossfeed"),mix,request)
+                            val rendered=AudioAnalysis.crossfeed(path,File(activity.cacheDir,"crossfeed"),mix,trim,request)
                             activity.runOnUiThread{result.success(rendered)}
                         } catch(e:CancellationException) {
                             activity.runOnUiThread{result.error("cancelled",null,null)}
@@ -135,21 +150,38 @@ object BackupFiles {
         resolver.query(children,arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID,DocumentsContract.Document.COLUMN_DISPLAY_NAME),null,null,null)?.use { c ->
             while(c.moveToNext()) {val n=c.getString(1);if(n.startsWith("electrowave-auto-") && n.endsWith(".ewbackup")) entries.add(n to c.getString(0))}
         }
-        for(entry in entries.sortedByDescending{it.first}.drop(5)) DocumentsContract.deleteDocument(resolver,DocumentsContract.buildDocumentUriUsingTree(root,entry.second))
+        for(entry in entries.sortedByDescending{it.first}.drop(5)) {
+            // The new backup is safely written; an old one that won't go is no failure.
+            try {DocumentsContract.deleteDocument(resolver,DocumentsContract.buildDocumentUriUsingTree(root,entry.second))} catch(_:Exception) {}
+        }
     }
 }
 
 /** Boots only the offline backup entry point; playback is never started here. */
 class BackupJob:JobService() {
+    private companion object {
+        /** A backup can be large and its folder may be in the cloud: never on the main thread. */
+        val executor=Executors.newSingleThreadExecutor()
+    }
     private var engine:FlutterEngine?=null
     override fun onStartJob(params:JobParameters):Boolean {
         val loader=FlutterInjector.instance().flutterLoader();loader.startInitialization(this);loader.ensureInitializationComplete(this,null)
-        val worker=FlutterEngine(this);engine=worker
+        // Without the usual plugins: attaching audio_service binds its service, which starts the whole app and its
+        // player in the background. The worker only needs path_provider, which goes through these two.
+        val worker=FlutterEngine(this,null,false);engine=worker
+        worker.plugins.add(JniPlugin());worker.plugins.add(JniFlutterPlugin())
+        val main=Handler(mainLooper)
         MethodChannel(worker.dartExecutor.binaryMessenger,"electrowave/backup_worker").setMethodCallHandler { call,result ->
             when(call.method) {
                 "config" -> result.success(getSharedPreferences("electrowave_backup",0).getString("uri",null))
-                "write" -> try { BackupFiles.write(this,call.argument<String>("uri")!!,call.argument<ByteArray>("bytes")!!);result.success(null) } catch(e:Exception){ result.error("backup",e.message,null) }
-                "finished" -> {result.success(null);Handler(mainLooper).post{jobFinished(params,call.arguments==false);worker.destroy();engine=null}}
+                "write" -> {val uri=call.argument<String>("uri")!!;val bytes=call.argument<ByteArray>("bytes")!!
+                    executor.execute {
+                        val failure=try {BackupFiles.write(this,uri,bytes);null} catch(e:Exception) {e}
+                        // The system may have stopped the job, and its engine with it, in the meantime.
+                        main.post{if(engine===worker) {if(failure==null) result.success(null) else result.error("backup",failure.message,null)}}
+                    }
+                }
+                "finished" -> {result.success(null);main.post{if(engine===worker) {engine=null;jobFinished(params,call.arguments==false);worker.destroy()}}}
                 else->result.notImplemented()
             }
         }

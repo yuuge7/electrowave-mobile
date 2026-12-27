@@ -119,6 +119,17 @@ Expression<bool>? _condition(Tracks t, SmartRule rule) {
       return switch (rule.operator) {
         SmartOperator.greaterThan => column.isBiggerThanValue(scaled),
         SmartOperator.lessThan => column.isSmallerThanValue(scaled),
+        _ when rule.field == SmartField.durationMinutes ||
+            rule.field == SmartField.listenedMinutes =>
+          // Lengths are kept to the millisecond, which no typed number hits.
+          // "is 4" means anything shown as 4:xx, "is 3.5" means 3:30.
+          column.isBiggerOrEqualValue(scaled) &
+              column.isSmallerThanValue(
+                scaled +
+                    (value == value.truncate()
+                        ? Duration.millisecondsPerMinute
+                        : Duration.millisecondsPerSecond),
+              ),
         _ => column.equals(scaled),
       };
 

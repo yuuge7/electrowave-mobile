@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
 import '../../../core/database/database.dart';
+import '../../../core/services/local_log.dart';
 import 'media_write_access.dart';
 import 'riff_tag_writer.dart';
 import 'rating_tags.dart';
@@ -174,8 +175,8 @@ TagFileResult applyTagEditToFile(String path, TagEdit edit) {
       );
       final after = _durationOf(file);
       if (before != null &&
-          after != null &&
-          (before - after).abs() > const Duration(seconds: 1)) {
+          (after == null ||
+              (before - after).abs() > const Duration(seconds: 1))) {
         throw StateError('Tag writer changed the audio duration');
       }
     }
@@ -301,9 +302,10 @@ bool _sameBytes(Uint8List a, Uint8List b) {
 /// otherwise a failed write would leave the user with no way to fix bad tags.
 ///
 /// The file itself is never edited in place: the tags go into a private copy,
-/// which replaces the original only once it is complete and checks out. A
-/// write that fails halfway therefore costs nothing, and a file whose tags
-/// can't be written never triggers a permission prompt.
+/// which replaces the original only once it is complete and checks out. The
+/// original is kept beside it meanwhile and put back if replacing it fails
+/// halfway, and a file whose tags can't be written never triggers a
+/// permission prompt.
 class TagWriter {
   TagWriter(this.db, {MediaWriteAccess? access})
     : _access = access ?? MediaWriteAccess();
@@ -386,21 +388,67 @@ class TagWriter {
       return switch (result) {
         TagFileResult.unsupported => _unsupported,
         TagFileResult.unchanged => null,
-        TagFileResult.written => await _replace(path, copyPath),
+        TagFileResult.written => await _replaceOrRestore(path, copyPath),
       };
     } catch (e) {
       return _failed(e);
     } finally {
-      if (copy != null && await copy.exists()) await copy.delete();
+      if (copy != null) await _discard(copy);
     }
   }
 
-  /// Puts the edited copy in place of [path].
-  Future<String?> _replace(String path, String editedPath) async {
+  /// Puts the edited copy in place of [path]. A full disk or a card pulled
+  /// out can end that halfway, with the song already gone from the file, so
+  /// the original waits in [editedPath]'s folder until it is over.
+  Future<String?> _replaceOrRestore(String path, String editedPath) async {
+    final original = File('$editedPath.original');
+    var keep = false;
+    try {
+      await File(path).copy(original.path);
+      return await _replace(path, (write) async {
+        try {
+          await write(editedPath);
+        } on PathAccessException {
+          // Refused before anything was written.
+          rethrow;
+        } catch (_) {
+          keep = true;
+          await write(original.path);
+          keep = false;
+          rethrow;
+        }
+      });
+    } catch (e, s) {
+      if (keep) {
+        LocalLog.record('$path is damaged; its original is ${original.path}');
+        LocalLog.record(e, s);
+        return 'Library updated, but writing the file failed and it could not '
+            'be put back';
+      }
+      rethrow;
+    } finally {
+      if (!keep) await _discard(original);
+    }
+  }
+
+  /// Only a leftover in the cache: failing to delete it says nothing about
+  /// how the edit went, and must not be reported in its place.
+  static Future<void> _discard(File file) async {
+    try {
+      if (await file.exists()) await file.delete();
+    } on FileSystemException catch (e, s) {
+      LocalLog.record(e, s);
+    }
+  }
+
+  Future<String?> _replace(
+    String path,
+    Future<void> Function(Future<void> Function(String source) write) guarded,
+  ) async {
     try {
       // Works for files the app may write directly: ones it created, and
       // anything on storage without scoped-storage rules.
-      await _overwrite(path, editedPath);
+      await guarded((source) => _overwrite(path, source));
       return null;
     } on PathAccessException catch (e) {
       // Shared storage owned by someone else (Android 10+ scoped storage, or
@@ -413,11 +461,11 @@ class TagWriter {
         return _denied;
       case LegacyWriteGrant():
         if (!(await Permission.storage.request()).isGranted) return _denied;
-        await _overwrite(path, editedPath);
+        await guarded((source) => _overwrite(path, source));
         return null;
       case UriWriteGrant(:final uri):
         // The grant covers the content URI, not the path.
-        await _access.write(uri, editedPath);
+        await guarded((source) => _access.write(uri, source));
         return null;
     }
   }

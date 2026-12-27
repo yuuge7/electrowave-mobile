@@ -416,9 +416,9 @@ class BackupService {
     final legacy = File(p.join(docs.path, kLegacyStagedFileName));
     final source = await staged.exists() ? staged : legacy;
     if (!await source.exists()) return false;
+    final replacement = File(p.join(docs.path, 'validated-import.db'));
     try {
       final bundle = BackupBundle.decode(await source.readAsBytes());
-      final replacement = File(p.join(docs.path, 'validated-import.db'));
       await replacement.writeAsBytes(bundle.files['database']!, flush: true);
       validateDatabase(replacement.path);
       final live = File(p.join(docs.path, kDatabaseFileName));
@@ -482,6 +482,9 @@ class BackupService {
       // Relocate cached artwork, whose original sandbox differs on a new phone.
       final raw = sqlite3.open(live.path);
       try {
+        // One transaction: a commit per track kept a big library on the splash
+        // screen for minutes.
+        raw.execute('BEGIN');
         for (final row in raw.select(
           'SELECT id,album_art_path FROM tracks WHERE album_art_path IS NOT NULL',
         )) {
@@ -493,17 +496,23 @@ class BackupService {
             ]);
           }
         }
+        raw.execute('COMMIT');
       } finally {
         raw.close();
       }
       await source.delete();
       await discardJournal();
-      await replacement.delete();
       return true;
     } catch (e, s) {
       await rollback();
       LocalLog.record(e, s);
       rethrow;
+    } finally {
+      try {
+        if (await replacement.exists()) await replacement.delete();
+      } catch (e, s) {
+        LocalLog.record(e, s); // Only a leftover copy; the import stands.
+      }
     }
   }
 }

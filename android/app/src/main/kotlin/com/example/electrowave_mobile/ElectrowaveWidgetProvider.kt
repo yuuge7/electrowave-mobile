@@ -97,7 +97,7 @@ open class ElectrowaveWidgetProvider : HomeWidgetProvider() {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(path, bounds)
             var scale = 1
-            while (bounds.outWidth / (scale * 2) >= TARGET_ART_PX) {
+            while (maxOf(bounds.outWidth, bounds.outHeight) / (scale * 2) >= TARGET_ART_PX) {
                 scale *= 2
             }
             BitmapFactory.decodeFile(

@@ -11,14 +11,31 @@ class AutomaticBackups {
       channel.invokeMethod<String>('pickBackupFolder');
   static Future<void> configure(String? uri) =>
       channel.invokeMethod('configureBackups', {'uri': uri});
-  static bool _running = false;
+  static Future<void>? _running;
   static Future<void> run(
     BackupService service,
     String uri, {
     bool force = false,
   }) async {
-    if (_running) return;
-    _running = true;
+    // One at a time. A forced run comes from someone who was just told to pick a
+    // folder, so it waits its turn instead of reporting a backup never made.
+    while (_running != null) {
+      if (!force) return;
+      await _running!.catchError((_) {});
+    }
+    final current = _running = _write(service, uri, force);
+    try {
+      await current;
+    } finally {
+      _running = null;
+    }
+  }
+
+  static Future<void> _write(
+    BackupService service,
+    String uri,
+    bool force,
+  ) async {
     try {
       final support = await getApplicationSupportDirectory();
       final last = File('${support.path}/last_automatic.ewbackup');
@@ -36,8 +53,6 @@ class AutomaticBackups {
     } catch (e, s) {
       LocalLog.record(e, s);
       rethrow;
-    } finally {
-      _running = false;
     }
   }
 }

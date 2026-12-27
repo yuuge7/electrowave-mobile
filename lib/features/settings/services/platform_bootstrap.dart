@@ -97,6 +97,12 @@ final platformBootstrapProvider = FutureProvider<void>((ref) async {
       }
     } catch (e, s) {
       LocalLog.record(e, s);
+      // Said out loud: a folder that was moved or deleted would otherwise leave
+      // the setting reading "On" with no backup ever written again.
+      if (ref.mounted) {
+        ref.read(playerMessageProvider.notifier).state =
+            'Automatic backup failed. Choose the backup folder again in Settings.';
+      }
     }
   }
 

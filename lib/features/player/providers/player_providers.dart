@@ -370,7 +370,11 @@ class PlayerController extends Notifier<PlayerQueueState> {
       if (!_loading) unawaited(_prepareNext());
     });
     ref.listen(settingsControllerProvider, (_, _) => unawaited(_prepareNext()));
-    ref.listen(sleepTimerProvider, (_, _) => unawaited(_prepareNext()));
+    // Only the mode matters here; the timer itself changes every second.
+    ref.listen(
+      sleepTimerProvider.select((timer) => timer?.endOfTrack ?? false),
+      (_, _) => unawaited(_prepareNext()),
+    );
 
     _positionSub = _handler.player.stream.position.listen(_onPosition);
     ref.onDispose(() => _positionSub?.cancel());
@@ -408,6 +412,7 @@ class PlayerController extends Notifier<PlayerQueueState> {
       final current = state.current;
       if (current != null &&
           current.durationMs == 0 &&
+          !handler.playsTrimmed &&
           duration > Duration.zero) {
         final ms = duration.inMilliseconds;
         unawaited(_db.updateTrackDurationIfMissing(current.id, ms));
@@ -490,16 +495,38 @@ class PlayerController extends Notifier<PlayerQueueState> {
   /// before closing the app).
   Future<void> next({bool auto = false, bool play = true}) async {
     await restore();
-    final s = state;
-    if (!auto &&
-        s.current != null &&
-        _meter.listenedMs >= 1000 &&
-        _handler.position.inMilliseconds < s.current!.durationMs - 2000 &&
-        !ref.read(privateSessionProvider)) {
-      // Never let a statistic get between the listener and the next track.
-      unawaited(_record(() => _db.recordSkip(s.current!.id)));
-    }
+    if (!auto) _bookSkip();
+    await _advance(auto: auto, play: play);
+  }
 
+  /// Counts the current track as skipped, if it was playing and there is
+  /// something to skip to.
+  void _bookSkip() {
+    final s = state;
+    final track = s.current;
+    if (track == null ||
+        _meter.listenedMs < 1000 ||
+        ref.read(privateSessionProvider)) {
+      return;
+    }
+    if (s.manualQueue.isEmpty &&
+        _nextContextIndex(s, wrap: s.repeat == RepeatMode.all) == null) {
+      return;
+    }
+    // With silences cut out, what plays is shorter than the track.
+    final playing = _handler.playsTrimmed
+        ? _handler.player.state.duration.inMilliseconds
+        : 0;
+    final length = playing > 0 ? playing : track.durationMs;
+    if (_handler.position.inMilliseconds >= length - 2000) return;
+    // Never let a statistic get between the listener and the next track.
+    unawaited(_record(() => _db.recordSkip(track.id)));
+  }
+
+  /// [next] without the bookkeeping, also for getting past a file that turned
+  /// out not to be there: that is not another skip of the current track.
+  Future<void> _advance({bool auto = false, bool play = true}) async {
+    final s = state;
     if (auto && s.repeat == RepeatMode.one) {
       if (s.current != null) await _loadAndPlay(s.current!, play: play);
       return;
@@ -871,18 +898,17 @@ class PlayerController extends Notifier<PlayerQueueState> {
         );
       } else {
         final index = _nextContextIndex(s, wrap: s.repeat == RepeatMode.all);
-        if (index == null || s.context[index].id != track.id) {
-          _loading = false;
-          // A user queue change may have overtaken an old native event.
-          // Never restart audio in response to that obsolete event.
-          await _prepareNext();
-          return;
+        if (index != null && s.context[index].id == track.id) {
+          state = s.copyWith(
+            current: track,
+            contextIndex: index,
+            fromManualQueue: false,
+          );
+        } else {
+          // The queue changed just as mpv moved on. What it moved on to is
+          // what is heard now, so show that and carry on from the new queue.
+          state = s.copyWith(current: track, fromManualQueue: true);
         }
-        state = s.copyWith(
-          current: track,
-          contextIndex: index,
-          fromManualQueue: false,
-        );
       }
       _loading = false;
       _watchCurrent(track);
@@ -907,7 +933,7 @@ class PlayerController extends Notifier<PlayerQueueState> {
           state.manualQueue.isNotEmpty ||
           _nextContextIndex(state, wrap: wrap) != null;
       if (anyLeft) {
-        await next(play: play);
+        await _advance(play: play);
       } else {
         _loading = false;
       }

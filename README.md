@@ -17,7 +17,7 @@ A local music player for Android, built with Flutter. Your files, on your phone 
 - **Background playback** — keeps playing with the screen off, with a media notification, lock screen controls, audio focus handling, and headset/bluetooth button support.
 - **Queue system** — playing a track from any list sets that list as the playback context; a manual queue (*Play next* / *Add to queue*) always takes priority. Reorder or remove from the queue screen.
 - **Sleep timer** — 15/30/45/60 min presets, custom duration, or "end of current track". Countdown chip on the now-playing screen; cancel or extend (+15 min) anytime. Fades out, then **closes the app outright** — playback service, notification and player all go, with position and queue saved for the next launch.
-- **Skip silence** — cuts silent stretches out as the audio plays (mpv `silenceremove`), so tracks finish before their tagged length.
+- **Skip silence** — plays a prepared copy with the silent stretches cut out, so tracks finish before their tagged length.
 - **Fade on pause** — short volume ramp on pause and resume instead of cutting the waveform mid-cycle. On by default; both live in Settings → Playback.
 - **Stop when unattended** — playback stops after a chosen stretch with no interaction at all (Settings → Playback: off / 30 min / 1 / 2 / 4 / 8 h, default 2 h). Any touch in the app, notification, widget or headset button resets it; automatic track advances do not.
 - **Playlists** — create, rename, reorder; add tracks from any track's context menu.

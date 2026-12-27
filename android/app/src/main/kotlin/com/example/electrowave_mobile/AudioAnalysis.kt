@@ -35,25 +35,27 @@ object AudioAnalysis {
     @Volatile var renderProgress=0.0
         private set
 
-    fun crossfeed(path:String,cache:File,mix:Boolean=true,request:Int=renderRequest.get()):String {
+    /** A copy of [path] with what mpv cannot do itself: crossfeed ([mix]), and long silences cut out ([trim]). */
+    fun crossfeed(path:String,cache:File,mix:Boolean=true,trim:Boolean=false,request:Int=renderRequest.get()):String {
         if(request!=renderRequest.get()) throw CancellationException()
         renderProgress=0.0
         cache.mkdirs()
         val source=File(path)
-        val key=MessageDigest.getInstance("SHA-256").digest((path+":"+mix+":"+source.length()+":"+source.lastModified()).toByteArray()).joinToString(""){"%02x".format(it)}
+        val key=MessageDigest.getInstance("SHA-256").digest((path+":"+mix+(if(trim) ":trim:" else ":")+source.length()+":"+source.lastModified()).toByteArray()).joinToString(""){"%02x".format(it)}
         val output=File(cache,"$key.flac")
         if(output.exists()) {output.setLastModified(System.currentTimeMillis());return output.path}
         val temporary=File(cache,"$key.tmp")
-        try {analyze(path,temporary,mix,request);check(temporary.renameTo(output)) {"Could not save crossfeed cache"}}
+        try {analyze(path,temporary,mix,trim,request);check(temporary.renameTo(output)) {"Could not save crossfeed cache"}}
         finally {temporary.delete()}
         // Keep a small working set. It contains derived audio only.
         cache.listFiles()?.filter{it.extension=="flac"}?.sortedByDescending{it.lastModified()}?.drop(5)?.forEach{it.delete()}
         return output.path
     }
-    fun analyze(path:String,render:File?=null,mix:Boolean=true,request:Int?=null):Map<String,Any> {
+    fun analyze(path:String,render:File?=null,mix:Boolean=true,trim:Boolean=false,request:Int?=null):Map<String,Any> {
         val extractor=MediaExtractor();var codec:MediaCodec?=null
         var rendered:PcmFlacWriter?=null
         var lowLeft=0.0;var lowRight=0.0
+        var silence:SilenceCutter?=null
         try {
             extractor.setDataSource(path)
             val index=(0 until extractor.trackCount).firstOrNull { extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/")==true }
@@ -97,7 +99,10 @@ object AudioAnalysis {
                     buffer.position(info.offset);buffer.limit(info.offset+info.size)
                     val width=when(encoding){AudioFormat.ENCODING_PCM_FLOAT,22->4;21->3;AudioFormat.ENCODING_PCM_8BIT->1;else->2}
                     var frameIndex=0
-                    if(render!=null && rendered==null) rendered=PcmFlacWriter(render,rate)
+                    if(render!=null && rendered==null) {
+                        rendered=PcmFlacWriter(render,rate)
+                        if(trim) silence=SilenceCutter(rate)
+                    }
                     if(render!=null) renderProgress=(info.presentationTimeUs.toDouble()/duration).coerceIn(0.0,1.0)
                     val alpha=1-exp(-2*PI*700/rate)
                     while(buffer.remaining()>=channels*width) {
@@ -121,7 +126,7 @@ object AudioAnalysis {
                         if(rendered!=null) {
                             if(channels==1) right=left
                             lowLeft+=alpha*(left-lowLeft);lowRight+=alpha*(right-lowRight)
-                            rendered.add(if(mix) (left+0.3*lowRight)/1.3 else left,if(mix) (right+0.3*lowLeft)/1.3 else right)
+                            if(silence?.keep(amplitude)!=false) rendered.add(if(mix) (left+0.3*lowRight)/1.3 else left,if(mix) (right+0.3*lowLeft)/1.3 else right)
                         }
                         val at=info.presentationTimeUs+frameIndex*1_000_000L/rate
                         val bucket=(at*256/duration).toInt().coerceIn(0,255)
@@ -133,6 +138,7 @@ object AudioAnalysis {
                     decoder.releaseOutputBuffer(i,false)
                 }
             }
+            if(trim) check(silence?.heard==true) {"Nothing but silence"}
             if(frames>0) blocks.add(sum/frames)
             val windows=if(blocks.size<4) listOf(blocks.average()) else (0..blocks.size-4).map { n -> (blocks[n]+blocks[n+1]+blocks[n+2]+blocks[n+3])/4 }
             fun lufs(e:Double)=-0.691+10*log10(max(e,1e-12))

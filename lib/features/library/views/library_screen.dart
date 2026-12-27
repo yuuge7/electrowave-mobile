@@ -25,7 +25,10 @@ class LibraryScreen extends ConsumerStatefulWidget {
 
 class _LibraryScreenState extends ConsumerState<LibraryScreen>
     with SingleTickerProviderStateMixin {
-  final _searchController = TextEditingController();
+  // The search outlives this screen, so the field has to open showing it.
+  late final _searchController = TextEditingController(
+    text: ref.read(librarySearchInputProvider),
+  );
   late final TabController _tabController = TabController(
     length: 6,
     vsync: this,
@@ -405,18 +408,20 @@ class _EmptyLibrary extends StatelessWidget {
 class MetadataBrowse extends ConsumerWidget {
   const MetadataBrowse({super.key, required this.years});
   final bool years;
+
+  List<String> _keysOf(Track t) => years
+      ? [
+          t.year?.toString() ?? 'Unknown year',
+          if (t.year != null) '${t.year! ~/ 10 * 10}s',
+        ]
+      : [(t.genre ?? '').trim().isEmpty ? 'Unknown genre' : t.genre!];
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final tracks = ref.watch(libraryTracksProvider).value ?? [];
     final groups = <String, List<Track>>{};
     for (final t in tracks) {
-      final keys = years
-          ? [
-              t.year?.toString() ?? 'Unknown year',
-              if (t.year != null) '${t.year! ~/ 10 * 10}s',
-            ]
-          : [t.genre ?? 'Unknown genre'];
-      for (final key in keys) {
+      for (final key in _keysOf(t)) {
         groups.putIfAbsent(key, () => []).add(t);
       }
     }
@@ -431,12 +436,26 @@ class MetadataBrowse extends ConsumerWidget {
         return ListTile(
           leading: Icon(years ? Icons.calendar_today : Icons.style),
           title: Text(key),
-          subtitle: Text('${groups[key]!.length} tracks'),
+          subtitle: Text(
+            '${groups[key]!.length} '
+            '${groups[key]!.length == 1 ? 'track' : 'tracks'}',
+          ),
           onTap: () => Navigator.of(context).push(
             MaterialPageRoute(
-              builder: (_) => TrackListScreen(
-                title: key,
-                tracks: AsyncValue.data(groups[key]!),
+              // Watched from the page itself, so a track edited or removed
+              // there does not stay on it.
+              builder: (_) => Consumer(
+                builder: (context, ref, _) => TrackListScreen(
+                  title: key,
+                  tracks: ref
+                      .watch(libraryTracksProvider)
+                      .whenData(
+                        (all) => [
+                          for (final t in all)
+                            if (_keysOf(t).contains(key)) t,
+                        ],
+                      ),
+                ),
               ),
             ),
           ),

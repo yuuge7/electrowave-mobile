@@ -108,7 +108,12 @@ Future<void> backupWorker() async {
   } catch (e, s) {
     LocalLog.record(e, s);
   } finally {
-    await db?.close();
+    try {
+      await db?.close();
+    } catch (e, s) {
+      LocalLog.record(e, s);
+    }
+    // Always sent: Android holds the job and its engine until it arrives.
     await worker.invokeMethod('finished', success);
   }
 }

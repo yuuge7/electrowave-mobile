@@ -34,6 +34,7 @@ import 'package:electrowave_mobile/shared/widgets/deck_nav_bar.dart';
 import 'package:electrowave_mobile/shared/widgets/mini_player.dart';
 import 'package:electrowave_mobile/shared/widgets/track_context_menu.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:intl/intl.dart';
@@ -690,6 +691,22 @@ void main() {
         });
       }
     }
+  });
+
+  testWidgets('a screen reader can pick a track', (tester) async {
+    final semantics = tester.ensureSemantics();
+    await _pump(
+      tester,
+      const TrackPickerScreen(),
+      size: _sizes.values.first,
+      textScale: 1,
+    );
+
+    final row = tester.getSemantics(
+      find.bySemanticsLabel('${_track.title}, ${_track.artist}').first,
+    );
+    expect(row.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    semantics.dispose();
   });
 
   group('track picker fits', () {

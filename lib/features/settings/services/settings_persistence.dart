@@ -66,7 +66,7 @@ class AppSettings {
   final List<double> eqGainsDb;
   final ReplayGainMode replayGain;
 
-  /// Cut silent stretches out of the audio as it plays (mpv `silenceremove`).
+  /// Play a prepared copy with the silent stretches cut out.
   /// Tracks then finish earlier than their tagged duration.
   final bool skipSilence;
 

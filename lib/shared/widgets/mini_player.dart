@@ -31,9 +31,12 @@ class MiniPlayer extends ConsumerWidget {
     final playing = ref.watch(playingProvider).value ?? false;
     final preparing = ref.watch(preparingProvider).value;
     final position = ref.watch(positionProvider).value ?? Duration.zero;
-    final duration = current.durationMs > 0
-        ? Duration(milliseconds: current.durationMs)
-        : (ref.watch(durationProvider).value ?? Duration.zero);
+    // The player's own length first, as on the full screen: with silence cut out
+    // the audio is shorter than its tag says.
+    final played = ref.watch(durationProvider).value ?? Duration.zero;
+    final duration = played > Duration.zero
+        ? played
+        : Duration(milliseconds: current.durationMs);
     final progress = duration.inMilliseconds > 0
         ? (position.inMilliseconds / duration.inMilliseconds).clamp(0.0, 1.0)
         : 0.0;

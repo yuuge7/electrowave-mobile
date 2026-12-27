@@ -92,7 +92,7 @@ class MainActivity : AudioServiceActivity() {
 
         val intent = when {
             Build.VERSION.SDK_INT < Build.VERSION_CODES.O -> appSettings
-            // Deep link to the channel itself when it exists — the app-level
+            // Deep link to the channel itself when it exists â€” the app-level
             // page does not show a channel's own on/off switch.
             hasPlaybackChannel() ->
                 Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)

@@ -475,6 +475,48 @@ void main() {
     expect(sessions.map((s) => s.trackId), contains(all[1].id));
   });
 
+  group('skips', () {
+    Future<int> skipsOf(Track track) async {
+      await pumpEventQueue();
+      return (await db.trackById(track.id))!.skipCount;
+    }
+
+    test('count once when the next file is missing', () async {
+      final all = await tracks(3);
+      await controller().playFromList(all[0], all, 'Library');
+      await File(all[1].filePath).delete();
+      await handler.listen(const Duration(milliseconds: 1300));
+
+      await controller().next();
+
+      expect(queue().current!.title, '2');
+      expect(await skipsOf(all[0]), 1);
+    });
+
+    test('do not count when there is nothing to skip to', () async {
+      final all = await tracks(1);
+      await controller().playFromList(all[0], all, 'Library');
+      await handler.listen(const Duration(milliseconds: 1300));
+
+      await controller().next();
+
+      expect(await skipsOf(all[0]), 0);
+    });
+  });
+
+  test('shows what mpv moved on to when the queue just changed', () async {
+    final all = await tracks(4);
+    await controller().playFromList(all[0], all, 'Library');
+
+    // Staged as the next track, then pushed back by a queue change that
+    // reached mpv too late.
+    await handler.onGaplessAdvanced!(all[2]);
+
+    expect(queue().current!.title, '2');
+    await controller().next();
+    expect(queue().current!.title, '1');
+  });
+
   test('the track picked last wins', () async {
     final all = await tracks(3);
     final slow = handler.holdNextLoad();
@@ -622,6 +664,8 @@ class _Handler extends Fake implements ElectrowaveAudioHandler {
   Duration position = Duration.zero;
   @override
   double get rate => 1;
+  @override
+  bool playsTrimmed = false;
   @override
   double get volume => 100;
 

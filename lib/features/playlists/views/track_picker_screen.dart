@@ -731,6 +731,10 @@ class _PickRow extends StatelessWidget {
       enabled: !disabled,
       label: semanticLabel,
       hint: disabled ? 'Already in the playlist' : 'Pick for the playlist',
+      // The tile's own actions are excluded along with its texts, so they have
+      // to be given again here or a screen reader cannot pick anything.
+      onTap: onTap,
+      onLongPress: onLongPress,
       excludeSemantics: true,
       child: row,
     );

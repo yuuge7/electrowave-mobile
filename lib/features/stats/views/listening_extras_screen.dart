@@ -1,14 +1,41 @@
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/database/database.dart';
 import '../../../core/database/database_provider.dart';
 import '../../library/views/track_list_screen.dart';
 
-final listeningExtrasProvider = FutureProvider.autoDispose<Map<String, Object>>((
-  ref,
-) async {
-  final db = ref.watch(databaseProvider);
-  final tracks = await db.watchLibrary().first;
+/// Adds a session to the hours of the day it was heard in, splitting it at each
+/// full hour instead of attributing a long mix to its start.
+@visibleForTesting
+void addToHours(List<int> hours, DateTime startedAt, int listenedMs) {
+  var start = startedAt;
+  var remaining = listenedMs;
+  while (remaining > 0) {
+    // Counted from the clock face rather than to `DateTime(…, hour + 1)`: in
+    // the hour that repeats when clocks go back, that can name a moment which
+    // has already passed, and the loop would never end.
+    final intoHour =
+        start.minute * Duration.millisecondsPerMinute +
+        start.second * Duration.millisecondsPerSecond +
+        start.millisecond;
+    final part = min(remaining, Duration.millisecondsPerHour - intoHour);
+    hours[start.hour] += part;
+    remaining -= part;
+    start = start.add(Duration(milliseconds: part));
+  }
+}
+
+/// Live, so a track removed from the forgotten list leaves it.
+final listeningExtrasProvider = StreamProvider.autoDispose<Map<String, Object>>(
+  (ref) {
+    final db = ref.watch(databaseProvider);
+    return db.watchLibrary().asyncMap((tracks) => _extras(db, tracks));
+  },
+);
+
+Future<Map<String, Object>> _extras(AppDatabase db, List<Track> tracks) async {
   final sessions = await db.select(db.listeningSessions).get();
   // Removed tracks too: their listening time still counts, so it needs a genre.
   final genreOf = {
@@ -16,26 +43,10 @@ final listeningExtrasProvider = FutureProvider.autoDispose<Map<String, Object>>(
   };
   final hours = List<int>.filled(24, 0);
   final genres = <String, int>{};
-  // Split sessions at each hour boundary instead of attributing a long mix to its start.
   for (final session in sessions) {
-    var start = session.startedAt;
-    var remaining = session.listenedMs;
-    while (remaining > 0) {
-      final boundary = DateTime(
-        start.year,
-        start.month,
-        start.day,
-        start.hour + 1,
-      );
-      final part = remaining.clamp(
-        0,
-        boundary.difference(start).inMilliseconds,
-      );
-      hours[start.hour] += part;
-      remaining -= part;
-      start = boundary;
-    }
-    final genre = genreOf[session.trackId] ?? 'Unknown genre';
+    addToHours(hours, session.startedAt, session.listenedMs);
+    final tagged = genreOf[session.trackId] ?? '';
+    final genre = tagged.trim().isEmpty ? 'Unknown genre' : tagged;
     genres.update(
       genre,
       (v) => v + session.listenedMs,
@@ -54,9 +65,13 @@ final listeningExtrasProvider = FutureProvider.autoDispose<Map<String, Object>>(
     'hours': hours,
     'genres': genres,
     'forgotten': forgotten,
-    'tracks': tracks.where((t) => t.startCount > 0).toList(),
+    'tracks': tracks.where((t) => t.startCount > 0).toList()
+      ..sort(
+        (a, b) =>
+            (b.skipCount / b.startCount).compareTo(a.skipCount / a.startCount),
+      ),
   };
-});
+}
 
 class ListeningExtrasScreen extends ConsumerWidget {
   const ListeningExtrasScreen({super.key});
@@ -73,11 +88,6 @@ class ListeningExtrasScreen extends ConsumerWidget {
           final genres = (data['genres'] as Map<String, int>).entries.toList()
             ..sort((a, b) => b.value.compareTo(a.value));
           final tracks = data['tracks'] as List<Track>;
-          tracks.sort(
-            (a, b) => (b.skipCount / b.startCount).compareTo(
-              a.skipCount / a.startCount,
-            ),
-          );
           final forgotten = data['forgotten'] as List<Track>;
           final peak = hours.fold<int>(0, (a, b) => a > b ? a : b);
           return ListView.builder(
@@ -117,9 +127,13 @@ class ListeningExtrasScreen extends ConsumerWidget {
                   onTap: () => Navigator.push(
                     context,
                     MaterialPageRoute(
-                      builder: (_) => TrackListScreen(
-                        title: 'Forgotten favourites',
-                        tracks: AsyncValue.data(forgotten),
+                      builder: (_) => Consumer(
+                        builder: (context, ref, _) => TrackListScreen(
+                          title: 'Forgotten favourites',
+                          tracks: ref
+                              .watch(listeningExtrasProvider)
+                              .whenData((d) => d['forgotten'] as List<Track>),
+                        ),
                       ),
                     ),
                   ),

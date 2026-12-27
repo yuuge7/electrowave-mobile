@@ -51,6 +51,7 @@ void main() {
                 listenedMs: const Value(90 * 60000),
               ),
             );
+        container.listen(listeningExtrasProvider, (_, _) {});
         final data = await container.read(listeningExtrasProvider.future);
         expect((data['forgotten'] as List<Track>).map((t) => t.id), [ids[1]]);
         final hours = data['hours'] as List<int>;

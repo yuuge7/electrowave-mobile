@@ -497,7 +497,9 @@ class AppDatabase extends _$AppDatabase {
 
     if (search.trim().isNotEmpty) {
       final terms = RegExp(
-        r'[\p{L}\p{N}_]+',
+        // Marks belong to the letter before them (a decomposed é), and an
+        // underscore on its own is nothing the index could match.
+        r'[\p{L}\p{N}][\p{L}\p{N}\p{M}_]*',
         unicode: true,
       ).allMatches(search).map((m) => '"${m[0]}"*').join(' AND ');
       if (terms.isEmpty) return Stream.value(const []);
@@ -612,7 +614,12 @@ class AppDatabase extends _$AppDatabase {
           if (matches.length == 1 &&
               !await File(matches.single.filePath).exists()) {
             await (update(tracks)..where((t) => t.id.equals(matches.single.id)))
-                .write(entry.copyWith(dateAdded: const Value.absent()));
+                .write(
+                  entry.copyWith(
+                    dateAdded: const Value.absent(),
+                    isDeleted: const Value(false),
+                  ),
+                );
             return matches.single.id;
           }
         }
@@ -985,6 +992,17 @@ class AppDatabase extends _$AppDatabase {
     final anyArtist = tracks.artist.min();
     final artistCount = tracks.artist.count(distinct: true);
 
+    // Asked of the album as a whole, once grouped. As a condition on the
+    // tracks it would leave an album found by a guest artist with only that
+    // artist's tracks to its name.
+    final needle = search.trim();
+    final matching = tracks.id.count(
+      filter:
+          containsText(tracks.album, needle) |
+          containsText(tracks.artist, needle) |
+          containsText(tracks.albumArtist, needle),
+    );
+
     final query = selectOnly(tracks)
       ..addColumns([
         tracks.album,
@@ -996,17 +1014,11 @@ class AppDatabase extends _$AppDatabase {
         artistCount,
       ])
       ..where(tracks.isDeleted.equals(false))
-      ..groupBy([tracks.album, tracks.albumArtist])
+      ..groupBy([
+        tracks.album,
+        tracks.albumArtist,
+      ], having: needle.isEmpty ? null : matching.isBiggerThanValue(0))
       ..orderBy([OrderingTerm.asc(tracks.album.collate(Collate.noCase))]);
-
-    if (search.trim().isNotEmpty) {
-      final needle = search.trim();
-      query.where(
-        containsText(tracks.album, needle) |
-            containsText(tracks.artist, needle) |
-            containsText(tracks.albumArtist, needle),
-      );
-    }
 
     return query.map((row) {
       final distinctArtists = row.read(artistCount) ?? 0;

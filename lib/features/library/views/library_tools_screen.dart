@@ -32,6 +32,56 @@ final librarySummaryProvider = StreamProvider.autoDispose<Map<String, Object>>(
   }),
 );
 
+/// Songs with the same title and artist whose lengths sit within two seconds of
+/// the next one. Compared against their neighbour rather than put in fixed
+/// two-second slots, which split a 3:59.9 from a 4:00.1.
+@visibleForTesting
+List<List<Track>> groupByTags(List<Track> tracks) {
+  final byTags = <(String, String), List<Track>>{};
+  for (final t in tracks) {
+    byTags
+        .putIfAbsent((t.title.toLowerCase(), t.artist.toLowerCase()), () => [])
+        .add(t);
+  }
+  final groups = <List<Track>>[];
+  for (final same in byTags.values) {
+    same.sort((a, b) => a.durationMs.compareTo(b.durationMs));
+    var group = <Track>[];
+    for (final t in same) {
+      if (group.isNotEmpty && t.durationMs - group.last.durationMs >= 2000) {
+        if (group.length > 1) groups.add(group);
+        group = [];
+      }
+      group.add(t);
+    }
+    if (group.length > 1) groups.add(group);
+  }
+  return groups;
+}
+
+/// Whether the two files hold the same bytes. False when either cannot be
+/// read: one bad file must not end the whole search.
+Future<bool> _sameBytes(String first, String second) async {
+  RandomAccessFile? left, right;
+  try {
+    left = await File(first).open();
+    right = await File(second).open();
+    while (true) {
+      final a = await left.read(65536), b = await right.read(65536);
+      if (a.length != b.length) return false;
+      if (a.isEmpty) return true;
+      for (var i = 0; i < a.length; i++) {
+        if (a[i] != b[i]) return false;
+      }
+    }
+  } on FileSystemException {
+    return false;
+  } finally {
+    await left?.close();
+    await right?.close();
+  }
+}
+
 class LibraryToolsScreen extends ConsumerStatefulWidget {
   const LibraryToolsScreen({super.key, required this.duplicates});
   final bool duplicates;
@@ -61,13 +111,7 @@ class _LibraryToolsScreenState extends ConsumerState<LibraryToolsScreen> {
       final tracks = await db.watchLibrary().first;
       if (!mounted) return;
       if (widget.duplicates) {
-        final byTags = <String, List<Track>>{};
-        for (final t in tracks) {
-          final key =
-              '${t.title.toLowerCase()}|${t.artist.toLowerCase()}|${t.durationMs ~/ 2000}';
-          byTags.putIfAbsent(key, () => []).add(t);
-        }
-        groups = byTags.values.where((g) => g.length > 1).toList();
+        groups = groupByTags(tracks);
         // Also inspect files folded into one library song, without altering them.
         final sizes = <int, List<String>>{};
         final scanner = ref.read(libraryScannerProvider);
@@ -106,29 +150,9 @@ class _LibraryToolsScreenState extends ConsumerState<LibraryToolsScreen> {
           for (final collision in hashes.values.where((v) => v.length > 1)) {
             final verified = <String>[collision.first];
             for (final candidate in collision.skip(1)) {
-              final left = await File(collision.first).open();
-              final right = await File(candidate).open();
-              var equal = true;
-              try {
-                while (equal) {
-                  final a = await left.read(65536), b = await right.read(65536);
-                  if (a.length != b.length) {
-                    equal = false;
-                    break;
-                  }
-                  if (a.isEmpty) break;
-                  for (var i = 0; i < a.length; i++) {
-                    if (a[i] != b[i]) {
-                      equal = false;
-                      break;
-                    }
-                  }
-                }
-              } finally {
-                await left.close();
-                await right.close();
+              if (await _sameBytes(collision.first, candidate)) {
+                verified.add(candidate);
               }
-              if (equal) verified.add(candidate);
             }
             if (verified.length > 1) found.add(verified);
           }
@@ -148,7 +172,7 @@ class _LibraryToolsScreenState extends ConsumerState<LibraryToolsScreen> {
           if (mounted) {
             setState(
               () => status =
-                  '${completed + 1}/${missing.length} · ${track.title}',
+                  '${completed + failed + 1}/${missing.length} · ${track.title}',
             );
           }
           try {
@@ -215,12 +239,12 @@ class _LibraryToolsScreenState extends ConsumerState<LibraryToolsScreen> {
                     tooltip: 'Hide this library entry',
                     icon: const Icon(Icons.remove_circle_outline),
                     onPressed: () async {
-                      await ref.read(databaseProvider).softDeleteTrack(t.id);
-                      unawaited(
-                        ref
-                            .read(playerControllerProvider.notifier)
-                            .removeTrackFromQueues(t.id),
+                      // Read first: the screen can be left during the write.
+                      final player = ref.read(
+                        playerControllerProvider.notifier,
                       );
+                      await ref.read(databaseProvider).softDeleteTrack(t.id);
+                      unawaited(player.removeTrackFromQueues(t.id));
                       if (!mounted) return;
                       setState(() {
                         group.removeWhere((track) => track.id == t.id);
